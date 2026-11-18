@@ -30,16 +30,31 @@ node skills/reusable-data-search/bin/search.mjs \
 | `PLAYWRIGHT_URL` | unset | Full Playwright endpoint, normally `http://127.0.0.1:3000/scrape` in the stack |
 | `RESEARCH_ENABLE_PLAYWRIGHT` | unset | Must be `1` to permit the last fallback |
 
-Do not put tokens in skill files, command arguments, fixtures, citations, or output. Firecrawl is consumed through the configured local Pi MCP bridge; inspect its live tool list and use only the tools it advertises. BrowserOS login use requires explicit human authorization and a dedicated profile.
+Do not put tokens in skill files, command arguments, fixtures, citations, or output. Firecrawl is consumed through the configured local Pi MCP bridge; inspect its live tool list and use only the tools it advertises. BrowserOS login use requires explicit human authorization and a dedicated profile. Scrapling has no fixed standalone endpoint in this repository: use only its configured direct MCP/UI extraction surface.
+
+## Route ownership
+
+Choose one route owner from [`skills/reusable-data-search/references/providers.md`](../skills/reusable-data-search/references/providers.md) from the declared need. The owners are intentionally non-overlapping:
+
+- **HTTP** owns known public static pages and standard HTTP APIs.
+- **Firecrawl** owns search, site crawl, scrape, parse, and Markdown through live Firecrawl MCP tools.
+- **Crawl4AI** owns configured JavaScript-capable crawl and structured extraction.
+- **Lightpanda** owns lightweight JavaScript rendering through an existing CDP adapter.
+- **BrowserOS** owns interactive or authenticated/stateful sessions after explicit human authorization.
+- **Playwright** owns only remaining full-browser compatibility, and only as the opt-in final helper fallback.
+- **Scrapling** owns resilient direct extraction against anti-bot or fingerprint protection through configured MCP/UI extraction.
+- **Scrape_01** owns durable datasets, checkpoints, deduplication, and repair, never ad-hoc search.
+
+Only the zero-dependency helper performs automatic fallback, and its route is exactly `HTTP -> configured Crawl4AI -> opt-in Playwright`. Pi must not fan out, duplicate a route through another provider, or silently switch an explicit route after an authorization or configuration failure.
 
 ## Research workflow
 
-- **Discovery**: use an available Pi search tool to find candidate URLs; verify each candidate with the helper or configured MCP provider.
+- **Discovery**: use an available Pi search tool to find candidate URLs; select Firecrawl for live search/crawl capability or pass selected URLs to the helper.
 - **Technical documentation**: prefer an official documentation URL or Context7 when available. Record the library/version and retrieval time.
 - **GitHub**: prefer repository, release, issue, or source URLs. Keep canonical URLs and distinguish source facts from inferred behavior.
 - **Comparisons**: collect at least two independent canonical sources, deduplicate them, record disagreements, and cite every conclusion.
 - **Freshness**: `fresh` means the retrieved or known source date is within `RESEARCH_MAX_AGE_DAYS`; `stale` means older; `unknown` means no trustworthy date. Do not silently treat unknown as fresh.
-- **Fallback**: HTTP -> configured Crawl4AI/Firecrawl -> Lightpanda or explicitly authorized BrowserOS -> Playwright only when needed. If a provider is unavailable, preserve its attempt error and continue without inventing evidence.
+- **Fallback**: follow only the selected matrix row. For helper-owned URLs, use HTTP, then configured Crawl4AI, then opt-in Playwright once each; explicit Firecrawl, Lightpanda, BrowserOS, Scrapling, and Scrape_01 routes do not become automatic attempts. If a provider is unavailable, preserve its attempt error and continue without inventing evidence.
 
 ## Output contract
 

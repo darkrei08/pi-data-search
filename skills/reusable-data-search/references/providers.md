@@ -2,21 +2,26 @@
 
 This file records the provider routes the skill is allowed to use. The route evidence was verified against `data-research-stack@346faba` on 2026-10-27. That repository owns service deployment; this standalone repository owns only the reusable skill and helper.
 
-| Provider | Verified route | Use | Credential / limit |
-| --- | --- | --- | --- |
-| HTTP | The requested `http(s)` URL | First attempt for public pages and APIs | `search.mjs` caps responses at 2,000,000 bytes and defaults to a 10s timeout |
-| Crawl4AI | `POST ${CRAWL4AI_URL}`; the stack default is `http://127.0.0.1:11235/crawl`; health `GET /health` | JS-capable crawl and structured extraction | Bearer token from `CRAWL4AI_API_TOKEN`; never print it. The configured route accepts `{ "urls": [...] }`. |
-| Firecrawl MCP | The configured local MCP bridge, normally `http://127.0.0.1:3010/mcp` | Search/scrape/crawl/parse through Pi's configured MCP tools | Use only tools returned by live MCP `tools/list`; do not guess a REST route or pass credentials in prompts. |
-| Lightpanda | `GET http://127.0.0.1:9222/json/version` by default | Lightweight CDP rendering | CDP is an integration boundary. Use an existing CDP adapter such as Scrape_01; do not hand-roll a browser protocol in the skill. |
-| BrowserOS neo | Viewer `http://127.0.0.1:6080/`; MCP `http://127.0.0.1:9010` by default | Interactive pages and explicitly authorized authenticated sessions | Never assume login. Use a dedicated profile and explicit human authorization. |
-| Playwright service | `GET ${PLAYWRIGHT_URL}/health`; `POST ${PLAYWRIGHT_URL}` with `{ "url": "https://..." }` | Last compatibility fallback | Enable explicitly with `RESEARCH_ENABLE_PLAYWRIGHT=1` and `PLAYWRIGHT_URL`; service accepts only HTTP(S). |
-| Scrape_01 | `GET http://127.0.0.1:8787/api/ping`, `/api/summary` by default | Durable dataset extraction, checkpoints, deduplication, and repair | Not a general search endpoint. Use its CLI/API for persistent datasets, not ad hoc search. |
+## Deterministic route matrix
+
+Select one owner from this table based on the declared research need. The final column describes the only automatic helper attempt allowed for that provider; `explicit only` means Pi must select it deliberately and the helper must not invoke it.
+
+| Provider | Route owner and verified surface | Choose only for | Auth boundary | Bounded output | Helper mode |
+| --- | --- | --- | --- | --- | --- |
+| HTTP | `search.mjs` requests the selected `http(s)` URL | Known public static pages and standard HTTP APIs | No credential is added; the URL must be HTTP(S) | 2,000,000-byte response cap, 10s default timeout, `--max-results`, and `--max-chars` | automatic: first |
+| Firecrawl | Pi's configured Firecrawl MCP bridge, normally `http://127.0.0.1:3010/mcp` | Search, site crawl, scrape, parse, or Markdown when live MCP tools advertise that capability | Inspect live MCP `tools/list`; never guess a REST route or put credentials in prompts | Apply the output contract and `--max-results`/`--max-chars` at synthesis | explicit only |
+| Crawl4AI | `search.mjs` posts to `${CRAWL4AI_URL}`; stack default `http://127.0.0.1:11235/crawl`; health `GET /health` | JavaScript-capable crawl and structured extraction after the HTTP attempt | Bearer token from `CRAWL4AI_API_TOKEN`; never print it; payload is `{ "urls": [...] }` | Same helper response and context bounds | automatic: second |
+| Lightpanda | Existing CDP adapter reads `GET http://127.0.0.1:9222/json/version` by default | Lightweight JavaScript rendering when a CDP adapter is appropriate | CDP is an integration boundary; do not hand-roll the protocol | The adapter must return bounded text and citations | explicit only |
+| BrowserOS | BrowserOS neo viewer `http://127.0.0.1:6080/` and MCP `http://127.0.0.1:9010` by default | Interactive, authenticated, or stateful user sessions | Dedicated profile plus explicit human authorization; never assume login | Extract only bounded, cited evidence from the authorized session | explicit only |
+| Playwright | `search.mjs` posts `{ "url": "https://..." }` to `${PLAYWRIGHT_URL}`; health `GET /health` | Remaining browser compatibility that needs a full browser after earlier helper routes | Requires `RESEARCH_ENABLE_PLAYWRIGHT=1` and `PLAYWRIGHT_URL`; HTTP(S) only | Same helper response and context bounds | automatic: final (opt-in) |
+| Scrapling | Configured direct MCP/UI extraction surface; no fixed standalone endpoint | Resilient direct extraction against anti-bot or fingerprint protection | Use only the live configured MCP/UI session; never invent a service URL or credential | Return bounded text through the output contract | explicit only |
+| Scrape_01 | Dataset API/CLI, with CDP adapter use where configured; default health `GET http://127.0.0.1:8787/api/ping` and summary `/api/summary` | Durable datasets, checkpoints, deduplication, and repair | Service-owned configuration and profile | Enforce dataset pagination/checkpoints plus the output contract | explicit only |
 
 ## Escalation and unavailable providers
 
-The deterministic helper tries direct HTTP, then configured Crawl4AI, then configured Playwright. Lightpanda and BrowserOS are intentionally delegated to existing Pi MCP/CDP integrations because their live protocol/session bindings are not a generic HTTP scrape contract. The SKILL decision order remains HTTP -> Crawl4AI/Firecrawl -> Lightpanda/BrowserOS -> Playwright.
+Route selection is need-based, not a provider fan-out. The deterministic helper alone may try `HTTP -> configured Crawl4AI -> opt-in Playwright`, once per provider and in that order. Firecrawl is not a hidden helper fallback; Lightpanda uses a CDP adapter; BrowserOS uses an explicitly authorized interactive session; Scrapling uses direct MCP/UI extraction; and Scrape_01 owns persistent dataset work. Do not invoke two owners for the same need or retry an explicit route through an unrelated owner.
 
-If a provider is absent, disabled, unauthorized, or returns an error, retain the failure in `failures[].attempts`, continue to the next allowed provider, and report the limitation. Never fabricate a result.
+If a selected provider is absent, disabled, unauthorized, or returns an error, retain the failure in `failures[].attempts` when the helper owns the attempt, or report the blocked explicit route without guessing a replacement. Continue only to the fallback named by the selected row. Never fabricate a result.
 
 ## Evidence sources
 
