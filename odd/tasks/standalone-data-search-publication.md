@@ -18,16 +18,16 @@ Source of truth for implementation, verification, delivery, and Task 3 handoff.
 
 ## Tasks
 
-- T1 (S1-S6): Port only the verified skill, helper, provider references, and functional tests from `data-research-stack@346faba`; adapt standalone paths and author metadata. Route: `skills/reusable-data-search`, `tests`, `references`. Commit: `HEAD` (`feat: publish standalone data search skill`).
-- T2 (S3-S8): Add zero-dependency package/test entrypoint, README installation and usage, and evidence/blocker documentation with exact verification state. Route: `package.json`, `README.md`, `docs`. Commit: `HEAD` (`feat: publish standalone data search skill`).
-- T3 (S7-S10): Run required checks, local smoke/config verification, inspect status/diff, commit, push, open and verify the issue-linked PR, and merge only after target checks are verified. Route: repository delivery. Commit: `HEAD` (`feat: publish standalone data search skill`); remote delivery pending.
+- T1 (S1-S6): Port only the verified skill, helper, provider references, and functional tests from `data-research-stack@346faba`; adapt standalone paths and author metadata. Route: `skills/reusable-data-search`, `tests`, `references`. Commit: `7d19e65` (`feat: publish standalone data search skill`).
+- T2 (S3-S8): Add zero-dependency package/test entrypoint, README installation and usage, and evidence/blocker documentation with exact verification state. Route: `package.json`, `README.md`, `docs`. Commit: `7d19e65` (`feat: publish standalone data search skill`).
+- T3 (S7-S10): Run required checks, local smoke/config verification, inspect status/diff, commit, push, open and verify the issue-linked PR, and merge only after target checks are verified. Route: repository delivery. Commit: pending; remote delivery pending.
 
 ## Log
 
 L1: You are the dedicated Pi worker for the authorized standalone Data Search publication task.
 
 REPOSITORY / WORKTREE
-- Repository: /root/git/personale/pi-data-search
+- Repository: /root/git/personale/pi.dev/pi-data-search
 - Branch: feat/standalone-data-search
 - Herdr workspace/pane: w2T:p1, agent: standalone_data_search
 - Remote: https://github.com/darkrei08/pi-data-search
@@ -72,10 +72,12 @@ Use ORCH_RUN=standalone-data-search-publication-20261027, ORCH_AGENT=standalone_
 L2: 2026-10-27: Verified issue #1 is OPEN with `status:approved` and `enhancement`; source of truth is the Git object at `data-research-stack@346faba` because the requested source branch is not checked out in the base worktree.
 L3: 2026-10-27: Target branch is unborn and contains only pre-existing agent scaffolding; those files remain untouched. CodeGraph is indexed for the parent tree, not this worktree, so source was verified directly from the pinned Git commit.
 L4: 2026-10-27: Scout confirmed the source helper is zero-dependency ESM and the source tests cover canonicalization, freshness, deduplication, bounded output, HTTP success, Crawl4AI fallback, and credential-safe provider exhaustion. No live Crawl4AI, Firecrawl, Lightpanda, BrowserOS, Playwright, or Scrape_01 measurements have been performed here.
-L5: 2026-10-27: Required syntax, functional, example.com HTTP, and diff checks passed. `npm test` passed 5/5 and `npm pack --dry-run` was constrained to the intended eight package files. Commit is `HEAD` with message `feat: publish standalone data search skill`; remote delivery remains pending.
+L5: 2026-10-27: Required syntax, functional, example.com HTTP, and diff checks passed. `npm test` passed 5/5 and `npm pack --dry-run` was constrained to the intended eight package files. Commit is `7d19e65` with message `feat: publish standalone data search skill`; remote delivery remains pending.
+L6: 2026-11-19: Reconciled provider ownership and local credential contracts with `data-research-stack@bc5f836`; committed as `92f3b37` (`feat: define data search provider routing`). Six functional tests, syntax, example.com HTTP, npm test, and diff checks passed. Cross-stack contract checks passed; stack `make config` and `make smoke` remain blocked by operator runtime configuration.
 
 ## Commit Evidence
 
-- T1: `HEAD` (`feat: publish standalone data search skill`)
-- T2: `HEAD` (`feat: publish standalone data search skill`)
-- T3: `HEAD` (`feat: publish standalone data search skill`), remote delivery pending
+- T1: `7d19e65` (`feat: publish standalone data search skill`)
+- T2: `7d19e65` (`feat: publish standalone data search skill`)
+- T3: pending; remote delivery pending
+- Routing reconciliation: `92f3b37` (`feat: define data search provider routing`)

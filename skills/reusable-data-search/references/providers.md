@@ -1,6 +1,6 @@
 # Provider contract
 
-This file records the provider routes the skill is allowed to use. The route evidence was verified against `data-research-stack@346faba` on 2026-10-27. That repository owns service deployment; this standalone repository owns only the reusable skill and helper.
+This file records the provider routes the skill is allowed to use. The route evidence was verified against `data-research-stack@bc5f836` on 2026-11-19; the standalone helper was originally published from `346faba`. That repository owns service deployment; this standalone repository owns only the reusable skill and helper.
 
 ## Deterministic route matrix
 
@@ -12,7 +12,7 @@ Select one owner from this table based on the declared research need. The final 
 | Firecrawl | Pi's configured Firecrawl MCP bridge, normally `http://127.0.0.1:3010/mcp` | Search, site crawl, scrape, parse, or Markdown when live MCP tools advertise that capability | Inspect live MCP `tools/list`; never guess a REST route or put credentials in prompts | Apply the output contract and `--max-results`/`--max-chars` at synthesis | explicit only |
 | Crawl4AI | `search.mjs` posts to `${CRAWL4AI_URL}`; stack default `http://127.0.0.1:11235/crawl`; health `GET /health` | JavaScript-capable crawl and structured extraction after the HTTP attempt | Bearer token from `CRAWL4AI_API_TOKEN`; never print it; payload is `{ "urls": [...] }` | Same helper response and context bounds | automatic: second |
 | Lightpanda | Existing CDP adapter reads `GET http://127.0.0.1:9222/json/version` by default | Lightweight JavaScript rendering when a CDP adapter is appropriate | CDP is an integration boundary; do not hand-roll the protocol | The adapter must return bounded text and citations | explicit only |
-| BrowserOS | BrowserOS neo viewer `http://127.0.0.1:6080/` and MCP `http://127.0.0.1:9010` by default | Interactive, authenticated, or stateful user sessions | Dedicated profile plus explicit human authorization; never assume login | Extract only bounded, cited evidence from the authorized session | explicit only |
+| BrowserOS | BrowserOS neo viewer on configured `NEO_VNC_PORT` (commonly `6080` or `7080`) and MCP `NEO_MCP_PORT` (commonly `9010`) | Interactive, authenticated, or stateful user sessions | Dedicated profile plus explicit human authorization; never assume login or probe another port | Extract only bounded, cited evidence from the authorized session | explicit only |
 | Playwright | `search.mjs` posts `{ "url": "https://..." }` to `${PLAYWRIGHT_URL}`; health `GET /health` | Remaining browser compatibility that needs a full browser after earlier helper routes | Requires `RESEARCH_ENABLE_PLAYWRIGHT=1` and `PLAYWRIGHT_URL`; HTTP(S) only | Same helper response and context bounds | automatic: final (opt-in) |
 | Scrapling | Configured direct MCP/UI extraction surface; no fixed standalone endpoint | Resilient direct extraction against anti-bot or fingerprint protection | Use only the live configured MCP/UI session; never invent a service URL or credential | Return bounded text through the output contract | explicit only |
 | Scrape_01 | Dataset API/CLI, with CDP adapter use where configured; default health `GET http://127.0.0.1:8787/api/ping` and summary `/api/summary` | Durable datasets, checkpoints, deduplication, and repair | Service-owned configuration and profile | Enforce dataset pagination/checkpoints plus the output contract | explicit only |
@@ -26,7 +26,7 @@ If a selected provider is absent, disabled, unauthorized, or returns an error, r
 ## Evidence sources
 
 - Canonical service owner: https://github.com/darkrei08/data-research-stack
-- Pinned route evidence: `data-research-stack@346faba`.
+- Pinned route evidence: `data-research-stack@bc5f836` (current routing and local credential contract); initial standalone extraction: `346faba`.
 - Crawl4AI self-hosting/API: https://docs.crawl4ai.com/core/self-hosting/
 - Firecrawl MCP: https://docs.firecrawl.dev/mcp-server
 - Playwright Docker: https://playwright.dev/docs/docker

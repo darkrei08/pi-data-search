@@ -2,7 +2,8 @@
 
 ## Provenance
 
-- Source of truth: `darkrei08/data-research-stack@346faba`, the pinned commit named by the publication task.
+- Initial standalone source: `darkrei08/data-research-stack@346faba`, the pinned commit named by the publication task.
+- Current routing and local credential contract: `darkrei08/data-research-stack@bc5f836`, verified in the stack worktree.
 - Copied/adapted files: `skills/reusable-data-search/SKILL.md`, `skills/reusable-data-search/bin/search.mjs`, `skills/reusable-data-search/references/providers.md`, and `tests/reusable-data-search.test.mjs`.
 - The [Data Research Stack](https://github.com/darkrei08/data-research-stack) owns service deployment and provider infrastructure. This repository owns the reusable skill, zero-dependency helper, tests, and standalone documentation.
 - No stack services, credentials, browser profiles, compose files, volumes, or generated setup files were copied.
@@ -33,6 +34,13 @@ Only the zero-dependency helper performs automatic fallback: HTTP, then configur
 | PASS | `npm pack --dry-run` | Package smoke completed; later constrained with `files` so repository scaffolding is excluded. |
 
 The functional tests use loopback mocks and placeholder test tokens only; they assert provider-matrix completeness, non-overlapping automatic attempts, canonicalization, freshness, deduplication, bounded context, HTTP retrieval, Crawl4AI fallback, provider exhaustion, and credential-safe output.
+
+## Cross-stack contract evidence
+
+- **PASS**: `data-research-stack@bc5f836`, `bash scripts/check-contracts.sh`; all local wrapper, keyless-route, and blank-template contract checks passed.
+- **BLOCKED**: `data-research-stack@bc5f836`, `make config`; requires operator-set `CRAWL4AI_API_TOKEN`, `FIRECRAWL_POSTGRES_PASSWORD`, and `FIRECRAWL_BULL_AUTH_KEY` in the stack's ignored `.env`.
+- **BLOCKED**: `data-research-stack@bc5f836`, `make smoke`; the configured Crawl4AI token and exact configured BrowserOS host port were unavailable during verification.
+- These stack checks are evidence for the service-owning repository, not a claim that this standalone worktree starts or owns those services.
 
 ## Limitations and resolution
 
