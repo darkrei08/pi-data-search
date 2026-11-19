@@ -11,6 +11,7 @@ import {
   freshness,
   deduplicate,
   boundContext,
+  createAgentReachSession,
 } from '../skills/reusable-data-search/bin/search.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -141,4 +142,82 @@ test('CLI reports provider exhaustion without leaking credentials', async () => 
   } finally {
     await close(target.server);
   }
+});
+
+test('agent-reach requires explicit authorization and a dedicated browser profile', () => {
+  const base = {
+    authorization: { granted: true, authorizedAt: '2026-11-19T09:00:00Z' },
+    profile: { id: 'agent-reach-research', dedicated: true },
+    session: 'session-2026-11-19-01',
+  };
+  assert.throws(() => createAgentReachSession({ ...base, authorization: undefined }), { code: 'AGENT_REACH_AUTHORIZATION_REQUIRED' });
+  assert.throws(() => createAgentReachSession({ ...base, authorization: { granted: false, authorizedAt: '2026-11-19T09:00:00Z' } }), { code: 'AGENT_REACH_AUTHORIZATION_REQUIRED' });
+  assert.throws(() => createAgentReachSession({ ...base, authorization: { granted: true } }), { code: 'AGENT_REACH_AUTHORIZATION_REQUIRED' });
+  assert.throws(() => createAgentReachSession({ ...base, profile: { id: 'agent-reach-research' } }), { code: 'AGENT_REACH_PROFILE_REQUIRED' });
+  assert.throws(() => createAgentReachSession({ ...base, profile: { id: 'default', dedicated: true } }), { code: 'AGENT_REACH_PROFILE_REQUIRED' });
+  assert.throws(() => createAgentReachSession({ ...base, session: undefined }), { code: 'AGENT_REACH_SESSION_REQUIRED' });
+  assert.throws(() => createAgentReachSession({ ...base, session: 'cookie=abc; Path=/' }), { code: 'AGENT_REACH_SESSION_REQUIRED' });
+  assert.throws(() => createAgentReachSession({ ...base, session: 'eyJhbGciOiJIUzI1NiJ9.payload.signature' }), { code: 'AGENT_REACH_SESSION_REQUIRED' });
+  assert.equal(createAgentReachSession(base).route, 'browseros');
+});
+
+test('agent-reach session references omit secret material and redact URLs', () => {
+  const marker = 'DO-NOT-PERSIST-7f3a';
+  const reference = createAgentReachSession({
+    authorization: { granted: true, authorizedAt: '2026-11-19T09:00:00Z', cookie: marker },
+    profile: { id: 'agent-reach-research', dedicated: true, cookies: marker },
+    session: 'session-2026-11-19-01',
+    cookies: marker,
+    localStorage: marker,
+    credentials: { refreshToken: marker },
+    now: '2026-11-20T00:00:00Z',
+    sources: [{
+      url: `https://user:pass@social.example/posts/1?access_token=${marker}&id=42#frag`,
+      title: `Public post token=${marker}`,
+      provider: 'browseros',
+      retrievedAt: '2026-11-19T00:00:00Z',
+      text: marker,
+      raw: marker,
+      cookie: marker,
+    }],
+  });
+  const serialized = JSON.stringify(reference);
+  assert.equal(reference.sources[0].citation.url, 'https://social.example/posts/1?id=42');
+  assert.equal(reference.sources[0].provider, 'browseros');
+  assert.equal(reference.sources[0].sourceType, 'web');
+  assert.doesNotMatch(serialized, new RegExp(marker));
+  assert.doesNotMatch(serialized, /cookies|localStorage|refreshToken|access_token/);
+});
+
+test('agent-reach references deduplicate and bound resumable citations', () => {
+  const reference = createAgentReachSession({
+    authorization: { granted: true, authorizedAt: '2026-11-19T09:00:00Z' },
+    profile: { id: 'agent-reach-research', dedicated: true },
+    session: 'session-2026-11-19-01',
+    now: '2026-11-20T00:00:00Z',
+    maxSources: 2,
+    sources: [
+      { url: 'https://social.example/posts/1?utm_source=x', title: 'One', provider: 'browseros', retrievedAt: '2026-11-19T00:00:00Z' },
+      { url: 'https://social.example/posts/1', title: 'One copy', provider: 'firecrawl', retrievedAt: '2026-11-19T00:00:00Z' },
+      { url: 'https://official.example/report', title: 'R'.repeat(500), provider: 'http', retrievedAt: '2026-11-19T00:00:00Z' },
+      { url: 'https://social.example/posts/2', title: 'Two', provider: 'browseros', retrievedAt: '2026-11-19T00:00:00Z' },
+    ],
+  });
+  assert.equal(reference.sources.length, 2);
+  assert.equal(reference.sources[0].url, 'https://social.example/posts/1');
+  assert.deepEqual(reference.sources[0].providers, ['browseros', 'firecrawl']);
+  assert.equal(reference.sources[1].title.length, 200);
+  assert.equal(reference.sources[0].freshness.status, 'fresh');
+  assert.equal(reference.truncated, true);
+  assert.equal(reference.omitted, 1);
+});
+
+test('agent-reach documentation states the authorization and non-persistence contract', () => {
+  const agentReachText = readFileSync(new URL('../skills/reusable-data-search/references/agent-reach.md', import.meta.url), 'utf8');
+  assert.match(skillText, /Agent Reach/);
+  assert.match(agentReachText, /explicit human authorization/);
+  assert.match(agentReachText, /dedicated profile/);
+  assert.match(agentReachText, /never[^\n]*(cookies|localStorage|refresh tokens)/i);
+  assert.match(agentReachText, /createAgentReachSession/);
+  assert.match(agentReachText, /no installed skill named `agent-reach`/);
 });

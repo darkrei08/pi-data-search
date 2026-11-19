@@ -17,6 +17,14 @@ Select one owner from this table based on the declared research need. The final 
 | Scrapling | Configured direct MCP/UI extraction surface; no fixed standalone endpoint | Resilient direct extraction against anti-bot or fingerprint protection | Use only the live configured MCP/UI session; never invent a service URL or credential | Return bounded text through the output contract | explicit only |
 | Scrape_01 | Dataset API/CLI, with CDP adapter use where configured; default health `GET http://127.0.0.1:8787/api/ping` and summary `/api/summary` | Durable datasets, checkpoints, deduplication, and repair | Service-owned configuration and profile | Enforce dataset pagination/checkpoints plus the output contract | explicit only |
 
+## Agent Reach capability
+
+Agent Reach is not a provider row and has no automatic helper attempt. It is an optional public-read capability owned by `data-research-stack` and installed from the pinned `Panniantong/Agent-Reach` GitHub release, never from PyPI. This repository does not vendor or require it. Select it explicitly only when the existing public route reports `unsupported`, `missing_body`, or `missing_subtitles`; otherwise the existing HTTP, Firecrawl, or Crawl4AI owner keeps the work. A `NEED_LOGIN` or platform-blocked result is an authorization boundary, not permission to switch to BrowserOS.
+
+Authenticated or stateful social sources remain on the BrowserOS row. After explicit human authorization and use of a dedicated profile, persist only non-secret profile/session handles, canonical URLs, retrieval time, source identity, freshness, and bounded citations through `createAgentReachSession`. Cookies, localStorage, refresh tokens, credentials, and raw authenticated page bodies are never extracted, printed, copied, persisted, transmitted, or committed.
+
+See [`agent-reach.md`](agent-reach.md) for the route decision, operator authorization, session lifecycle, and resumption example.
+
 ## Escalation and unavailable providers
 
 Route selection is need-based, not a provider fan-out. The deterministic helper alone may try `HTTP -> configured Crawl4AI -> opt-in Playwright`, once per provider and in that order. Firecrawl is not a hidden helper fallback; Lightpanda uses a CDP adapter; BrowserOS uses an explicitly authorized interactive session; Scrapling uses direct MCP/UI extraction; and Scrape_01 owns persistent dataset work. Do not invoke two owners for the same need or retry an explicit route through an unrelated owner.
@@ -31,3 +39,4 @@ If a selected provider is absent, disabled, unauthorized, or returns an error, r
 - Firecrawl MCP: https://docs.firecrawl.dev/mcp-server
 - Playwright Docker: https://playwright.dev/docs/docker
 - Lightpanda CDP source: https://github.com/lightpanda-io/browser
+- Optional Agent Reach release: https://github.com/Panniantong/Agent-Reach/releases/tag/v1.6.1 (verified through `data-research-stack@e8f2c82`; not installed by this repository)

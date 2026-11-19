@@ -5,6 +5,11 @@ import { createHash } from 'node:crypto';
 const DEFAULT_MAX_BYTES = 2_000_000;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const TRACKING_PARAMS = new Set(['fbclid', 'gclid', 'ref', 'referrer']);
+const SENSITIVE_QUERY_PARAMS = new Set(['access_token', 'api_key', 'apikey', 'auth', 'authorization', 'code', 'cookie', 'key', 'passwd', 'password', 'refresh_token', 'secret', 'session', 'sessionid', 'sig', 'signature', 'token']);
+const SECRET_HANDLE_PREFIX = /^(?:eyJ|bearer[._-]|basic[._-]|gh[pousr]_|github_pat_|xox[baprs]-)/i;
+const SECRET_TEXT_PATTERN = /\b(?:access_token|refresh_token|token|api[_-]?key|authorization|cookie|password|secret|session(?:id)?)\s*[=:]\s*[^\s&;,]+/gi;
+const SAFE_SESSION_HANDLE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const AGENT_REACH_PROVIDERS = new Set(['http', 'firecrawl', 'crawl4ai', 'lightpanda', 'browseros', 'playwright', 'scrapling', 'scrape_01', 'agent-reach']);
 
 function requireHttpUrl(value) {
   const url = new URL(String(value));
@@ -83,6 +88,100 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
     truncated ||= clipped;
   }
   return { records: result, truncated, omitted: Math.max(0, records.length - result.length) };
+}
+
+function agentReachError(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+function requireSessionHandle(value, field) {
+  const handle = String(value ?? '').trim();
+  if (!SAFE_SESSION_HANDLE.test(handle) || SECRET_HANDLE_PREFIX.test(handle)) throw agentReachError(`AGENT_REACH_${field}_REQUIRED`, `Agent Reach requires a non-secret ${field.toLowerCase()} handle`);
+  return handle;
+}
+
+function redactEvidenceText(value, maxChars) {
+  return normalizeText(value).replace(SECRET_TEXT_PATTERN, '[redacted]').slice(0, maxChars);
+}
+
+function redactSessionUrl(value) {
+  const url = requireHttpUrl(value);
+  url.username = '';
+  url.password = '';
+  for (const key of [...url.searchParams.keys()]) {
+    if (SENSITIVE_QUERY_PARAMS.has(key.toLowerCase())) url.searchParams.delete(key);
+  }
+  return canonicalizeUrl(url.toString());
+}
+
+function sessionCitationSource(input, { now, maxAgeDays }) {
+  let url;
+  try {
+    url = redactSessionUrl(input?.url);
+  } catch (error) {
+    // Do not retain the parser error: it can contain the original URL with userinfo or query secrets.
+    void error;
+    throw agentReachError('AGENT_REACH_SOURCE_INVALID', 'Agent Reach source URL must be an http(s) URL');
+  }
+  const retrievedAt = new Date(parseDate(input?.retrievedAt) ?? parseDate(now)).toISOString();
+  const title = redactEvidenceText(input?.title, 200) || url;
+  const provider = String(input?.provider || 'browseros').toLowerCase();
+  if (!AGENT_REACH_PROVIDERS.has(provider)) throw agentReachError('AGENT_REACH_PROVIDER_INVALID', 'Agent Reach source provider is not allowed');
+  return {
+    url,
+    title,
+    provider,
+    providers: [provider],
+    sourceType: classifySource(url),
+    retrievedAt,
+    freshness: freshness({ retrievedAt, publishedAt: input?.publishedAt, updatedAt: input?.updatedAt, now, maxAgeDays }),
+    citation: { url, title, retrievedAt },
+  };
+}
+
+export function createAgentReachSession({
+  authorization,
+  profile,
+  session,
+  sources = [],
+  now = new Date().toISOString(),
+  maxSources = 20,
+  maxAgeDays = 30,
+} = {}) {
+  if (!authorization || authorization.granted !== true) throw agentReachError('AGENT_REACH_AUTHORIZATION_REQUIRED', 'Agent Reach requires explicit human authorization');
+  const authorizedAt = parseDate(authorization.authorizedAt);
+  if (authorizedAt === null) throw agentReachError('AGENT_REACH_AUTHORIZATION_REQUIRED', 'Agent Reach authorization requires a timestamp');
+  const profileId = requireSessionHandle(profile?.id, 'PROFILE');
+  if (profile?.dedicated !== true || profileId === 'default') throw agentReachError('AGENT_REACH_PROFILE_REQUIRED', 'Agent Reach requires a dedicated profile');
+  const sessionId = requireSessionHandle(session, 'SESSION');
+  const nowIso = new Date(parseDate(now) ?? Date.now()).toISOString();
+  const normalized = [];
+  const byUrl = new Map();
+  for (const input of Array.isArray(sources) ? sources : []) {
+    const source = sessionCitationSource(input, { now: nowIso, maxAgeDays });
+    const existing = byUrl.get(source.url);
+    if (existing) {
+      existing.providers = [...new Set([...existing.providers, ...source.providers])];
+      continue;
+    }
+    byUrl.set(source.url, source);
+    normalized.push(source);
+  }
+  const limit = Math.max(0, Number(maxSources) || 0);
+  const bounded = normalized.slice(0, limit);
+  return {
+    capability: 'agent-reach',
+    route: 'browseros',
+    authorization: { granted: true, authorizedAt: new Date(authorizedAt).toISOString() },
+    profile: profileId,
+    session: sessionId,
+    retrievedAt: nowIso,
+    sources: bounded,
+    truncated: normalized.length > bounded.length,
+    omitted: Math.max(0, normalized.length - bounded.length),
+  };
 }
 
 function decodeEntities(value) {
@@ -239,19 +338,19 @@ function parseArgs(argv) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   try {
     const { urls, options } = parseArgs(process.argv.slice(2));
-    if (options.help) { console.log('Usage: node skills/reusable-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]'); process.exit(0); }
+    if (options.help) { process.stdout.write('Usage: node skills/reusable-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]\n'); process.exit(0); }
     const result = await collect(urls, options);
-    if (options.json) console.log(JSON.stringify(result, null, 2));
-    else for (const record of result.records) console.log(`[${record.provider}] ${record.title}\n${record.citation.url}\n${record.text}\n`);
+    if (options.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+    else for (const record of result.records) process.stdout.write(`[${record.provider}] ${record.title}\n${record.citation.url}\n${record.text}\n\n`);
     if (!result.records.length && result.failures.length) {
-      if (!options.json) console.error(JSON.stringify({ error: 'provider_unavailable', failures: result.failures }, null, 2));
-      else console.error(JSON.stringify({ error: 'provider_unavailable', failures: result.failures }));
+      if (!options.json) process.stderr.write(`${JSON.stringify({ error: 'provider_unavailable', failures: result.failures }, null, 2)}\n`);
+      else process.stderr.write(`${JSON.stringify({ error: 'provider_unavailable', failures: result.failures })}\n`);
       process.exitCode = 1;
     }
   } catch (error) {
     const output = { error: error.code === 'PROVIDER_UNAVAILABLE' ? 'provider_unavailable' : 'invalid_request', message: error.message };
     if (error.attempts) output.attempts = error.attempts;
-    console.error(JSON.stringify(output));
+    process.stderr.write(`${JSON.stringify(output)}\n`);
     process.exitCode = 1;
   }
 }

@@ -47,18 +47,33 @@ Choose one route owner from [`skills/reusable-data-search/references/providers.m
 
 Only the zero-dependency helper performs automatic fallback, and its route is exactly `HTTP -> configured Crawl4AI -> opt-in Playwright`. Pi must not fan out, duplicate a route through another provider, or silently switch an explicit route after an authorization or configuration failure.
 
+## Agent Reach and authenticated social research
+
+Agent Reach is an optional public-read capability for social platforms that the public routes cannot read. There is no installed skill named `agent-reach`; the related [`data-research-stack`](https://github.com/darkrei08/data-research-stack) adapter owns the optional `Panniantong/Agent-Reach` `v1.6.1` installation from a GitHub release, never from PyPI. This repository does not vendor or require it.
+
+- Use the existing HTTP, Firecrawl, or Crawl4AI owner first for public social and official-source pages.
+- Select Agent Reach explicitly only when that route reports an unsupported platform or missing body/subtitles; keep its `public-read` profile and explicit failure codes.
+- Use BrowserOS for authenticated or stateful sources only after explicit human authorization and with a dedicated profile.
+- Never silently turn a `NEED_LOGIN`, rate-limit, or platform block into a BrowserOS attempt.
+
+For resumable research, `createAgentReachSession` records only the dedicated profile handle, opaque session handle, authorization time, canonical URLs, titles, source identity, retrieval time, freshness, and bounded citations. It strips URL userinfo and sensitive query parameters and ignores unknown or secret-shaped fields. Never extract, print, copy, persist, transmit, or commit cookies, localStorage, refresh tokens, credentials, or raw authenticated page content. To resume, reload the safe reference, ask the operator to reauthorize the same dedicated profile, and attach a fresh session handle; the reference is a citation index, not a credential.
+
+See [`references/agent-reach.md`](../skills/reusable-data-search/references/agent-reach.md) for the route table, authorization boundary, lifecycle, and example.
+
 ## Research workflow
 
 - **Discovery**: use an available Pi search tool to find candidate URLs; select Firecrawl for live search/crawl capability or pass selected URLs to the helper.
 - **Technical documentation**: prefer an official documentation URL or Context7 when available. Record the library/version and retrieval time.
 - **GitHub**: prefer repository, release, issue, or source URLs. Keep canonical URLs and distinguish source facts from inferred behavior.
 - **Comparisons**: collect at least two independent canonical sources, deduplicate them, record disagreements, and cite every conclusion.
+- **Social sources**: keep public routes first; use Agent Reach `public-read` only as an explicit fallback for an unsupported or body-missing public platform.
+- **Authenticated sources**: use BrowserOS only after operator authorization and a dedicated profile. Record a safe session reference, then release the session when the authorization window ends.
 - **Freshness**: `fresh` means the retrieved or known source date is within `RESEARCH_MAX_AGE_DAYS`; `stale` means older; `unknown` means no trustworthy date. Do not silently treat unknown as fresh.
 - **Fallback**: follow only the selected matrix row. For helper-owned URLs, use HTTP, then configured Crawl4AI, then opt-in Playwright once each; explicit Firecrawl, Lightpanda, BrowserOS, Scrapling, and Scrape_01 routes do not become automatic attempts. If a provider is unavailable, preserve its attempt error and continue without inventing evidence.
 
 ## Output contract
 
-The helper emits `records`, `failures`, `truncated`, and `omitted`. Each record includes `citation`, `freshness`, `provider`, `sourceType`, and bounded `text`.
+The helper emits `records`, `failures`, `truncated`, and `omitted`. Each record includes `citation`, `freshness`, `provider`, `sourceType`, and bounded `text`. Agent Reach session references include `capability`, `route`, `authorization`, `profile`, `session`, `retrievedAt`, bounded `sources`, `truncated`, and `omitted`; source entries never include page bodies or secrets.
 
 ## Verification
 
