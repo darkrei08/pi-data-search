@@ -36,5 +36,6 @@ Return `records`, `failures`, `truncated`, and `omitted`. Each record must inclu
 ## References
 
 - `references/providers.md` for verified provider routes and limits.
+- `bin/fast-anything.mjs` for the read-only profiler bridge (`doctor`, `scan`, `list-candidates`); see `../../docs/fast-anything.md`.
 - `../../docs/reusable-data-search.md` for installation, configuration, and examples.
 - [`data-research-stack`](https://github.com/darkrei08/data-research-stack) owns service deployment and provider infrastructure; this repository owns the reusable skill and its standalone helper.

@@ -51,4 +51,4 @@ Firecrawl MCP, Lightpanda, and BrowserOS are Pi integrations documented in [`pro
 
 Use the skill for source discovery, technical documentation, GitHub research, and evidence-based comparisons. Preserve citations, freshness classification, canonical URL and content deduplication, bounded context, provider fallback, credential-safe errors, and explicit unavailable-provider failures.
 
-See [`docs/reusable-data-search.md`](docs/reusable-data-search.md) for the detailed workflow and [`docs/evidence-and-blockers.md`](docs/evidence-and-blockers.md) for pinned provenance and verification evidence.
+See [`docs/reusable-data-search.md`](docs/reusable-data-search.md) for the detailed workflow, [`docs/fast-anything.md`](docs/fast-anything.md) for the read-only `fast-anything` bridge (`doctor`, `scan`, `list-candidates`), and [`docs/evidence-and-blockers.md`](docs/evidence-and-blockers.md) for pinned provenance and verification evidence.
