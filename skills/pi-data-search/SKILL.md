@@ -1,5 +1,5 @@
 ---
-name: reusable-data-search
+name: pi-data-search
 description: "Trigger: source discovery, technical documentation, GitHub research, evidence comparison. Research through configured providers with cited, fresh, deduplicated, bounded evidence."
 license: Apache-2.0
 metadata:
@@ -38,7 +38,7 @@ Load for source discovery, official technical documentation, GitHub repository/f
 
 | Need | Route |
 | --- | --- |
-| Known public URL | HTTP first through `node skills/reusable-data-search/bin/search.mjs --url ... --json` |
+| Known public URL | HTTP first through `node skills/pi-data-search/bin/search.mjs --url ... --json` |
 | Search/discovery | Pi search tool, then select Firecrawl for live crawl/search or pass selected URLs to the helper |
 | Official library/API docs | Context7 when available, otherwise an official documentation URL fetched by the selected route |
 | GitHub research | GitHub URL or an MCP search tool listed by the live Firecrawl MCP session |
@@ -51,5 +51,5 @@ Return `records`, `failures`, `truncated`, and `omitted`. Each record must inclu
 ## References
 
 - `references/providers.md` for verified provider routes and limits.
-- `../../docs/reusable-data-search.md` for installation, configuration, and examples.
+- `../../docs/pi-data-search.md` for installation, configuration, and examples.
 - [`data-research-stack`](https://github.com/darkrei08/data-research-stack) owns service deployment and provider infrastructure; this repository owns the reusable skill and its standalone helper.

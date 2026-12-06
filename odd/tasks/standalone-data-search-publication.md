@@ -10,7 +10,7 @@ Source of truth for implementation, verification, delivery, and Task 3 handoff.
 4. **S4**: "Explicit canonical link to https://github.com/darkrei08/data-research-stack and explain that the stack owns services while this repository owns the reusable skill."
 5. **S5**: "A docs/evidence-and-blockers.md (or equivalent) recording provenance from data-research-stack commit 346faba, verified provider surfaces, exact checks already run, known limitations, and how to resolve them: Crawl4AI requires configured CRAWL4AI_URL + CRAWL4AI_API_TOKEN; Scrape_01 smoke requires its worktree-local data directory; BrowserOS authenticated use remains explicit; live provider/cache measurements were not performed."
 6. **S6**: "Preserve citation, freshness, deduplication, bounded context, fallback, credential-safe errors, and unavailable-provider behavior."
-7. **S7**: "Run exactly and record:\n   - node --check skills/reusable-data-search/bin/search.mjs\n   - node --test tests/reusable-data-search.test.mjs\n   - node skills/reusable-data-search/bin/search.mjs --url https://example.com --json\n   - git diff --check"
+7. **S7**: "Run exactly and record:\n   - node --check skills/reusable-data-search/bin/search.mjs\n   - node --test tests/pi-data-search.test.mjs\n   - node skills/reusable-data-search/bin/search.mjs --url https://example.com --json\n   - git diff --check"
 8. **S8**: "Run a local smoke/config check proportionate to this standalone repo. Do not invent or print credentials. Mark stack-dependent checks explicitly NOT RUN or BLOCKED with the exact reason."
 9. **S9**: "Inspect diff/status. Commit one focused Conventional Commit, e.g. \"feat: publish standalone data search skill\". Update the task document commit fields."
 10. **S10**: "Push feat/standalone-data-search to origin. Create a PR for issue #1 with exact test plan and blocker notes. Because the user explicitly authorized publication and all delivery steps, merge only after the checks and PR state are verified, then push/verify the default branch if appropriate. Do not close issue #1 until the final public repository state and links are verified."
@@ -42,8 +42,8 @@ Read the exact source from /root/git/personale/data-research-stack branch feat/r
 - skills/reusable-data-search/SKILL.md
 - skills/reusable-data-search/bin/search.mjs
 - skills/reusable-data-search/references/providers.md
-- tests/reusable-data-search.test.mjs
-- docs/reusable-data-search.md
+- tests/pi-data-search.test.mjs
+- docs/pi-data-search.md
 - odd/tasks/reusable-data-search.md
 Do not copy unrelated stack services, credentials, browser profiles, compose files, volumes, or generated setup files.
 
@@ -59,7 +59,7 @@ PROCESS / QUALITY
 2. Copy/adapt only the verified skill files from commit 346faba. Add tests for standalone public behavior and no credential leakage. Keep dependencies zero unless strictly necessary.
 3. Run exactly and record:
    - node --check skills/reusable-data-search/bin/search.mjs
-   - node --test tests/reusable-data-search.test.mjs
+   - node --test tests/pi-data-search.test.mjs
    - node skills/reusable-data-search/bin/search.mjs --url https://example.com --json
    - git diff --check
 4. Run a local smoke/config check proportionate to this standalone repo. Do not invent or print credentials. Mark stack-dependent checks explicitly NOT RUN or BLOCKED with the exact reason.

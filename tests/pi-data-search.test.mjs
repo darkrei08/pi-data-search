@@ -11,12 +11,12 @@ import {
   freshness,
   deduplicate,
   boundContext,
-} from '../skills/reusable-data-search/bin/search.mjs';
+} from '../skills/pi-data-search/bin/search.mjs';
 
 const execFileAsync = promisify(execFile);
-const cli = new URL('../skills/reusable-data-search/bin/search.mjs', import.meta.url);
-const skillText = readFileSync(new URL('../skills/reusable-data-search/SKILL.md', import.meta.url), 'utf8');
-const providerReferenceText = readFileSync(new URL('../skills/reusable-data-search/references/providers.md', import.meta.url), 'utf8');
+const cli = new URL('../skills/pi-data-search/bin/search.mjs', import.meta.url);
+const skillText = readFileSync(new URL('../skills/pi-data-search/SKILL.md', import.meta.url), 'utf8');
+const providerReferenceText = readFileSync(new URL('../skills/pi-data-search/references/providers.md', import.meta.url), 'utf8');
 
 function routeMatrix(markdown) {
   const start = markdown.indexOf('## Deterministic route matrix');

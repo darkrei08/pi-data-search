@@ -1,19 +1,19 @@
 # Reusable Data Search
 
-`skills/reusable-data-search` is the Pi instruction contract and `skills/reusable-data-search/bin/search.mjs` is its credential-safe, deterministic evidence helper.
+`skills/pi-data-search` is the Pi instruction contract and `skills/pi-data-search/bin/search.mjs` is its credential-safe, deterministic evidence helper.
 
 The standalone repository owns these reusable assets. The [Data Research Stack](https://github.com/darkrei08/data-research-stack) owns service deployment and provider infrastructure. Use the stack's documented service endpoints when configured; do not copy its compose files, credentials, browser profiles, volumes, or generated setup files into this repository.
 
 ## Install
 
 ```bash
-ln -sfn "$PWD/skills/reusable-data-search" ~/.pi/agent/skills/reusable-data-search
+ln -sfn "$PWD/skills/pi-data-search" ~/.pi/agent/skills/pi-data-search
 ```
 
 Reload Pi after changing its skill configuration. The helper uses only Node.js built-ins and can be run directly:
 
 ```bash
-node skills/reusable-data-search/bin/search.mjs \
+node skills/pi-data-search/bin/search.mjs \
   --url https://example.com \
   --max-results 10 --max-chars 12000 --json
 ```
@@ -34,7 +34,7 @@ Do not put tokens in skill files, command arguments, fixtures, citations, or out
 
 ## Route ownership
 
-Choose one route owner from [`skills/reusable-data-search/references/providers.md`](../skills/reusable-data-search/references/providers.md) from the declared need. The owners are intentionally non-overlapping:
+Choose one route owner from [`skills/pi-data-search/references/providers.md`](../skills/pi-data-search/references/providers.md) from the declared need. The owners are intentionally non-overlapping:
 
 - **HTTP** owns known public static pages and standard HTTP APIs.
 - **Firecrawl** owns search, site crawl, scrape, parse, and Markdown through live Firecrawl MCP tools.

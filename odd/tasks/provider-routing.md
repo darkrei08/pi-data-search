@@ -28,7 +28,7 @@ L1: Work only in /root/git/personale/pi.dev/pi-data-search/.worktrees/provider-r
 - Provider matrix covers HTTP, Firecrawl, Crawl4AI, Lightpanda, BrowserOS, Playwright, Scrapling, and Scrape_01 exactly once.
 - Automatic helper modes are limited to HTTP first, Crawl4AI second, and opt-in Playwright final; the other five providers are explicit only.
 - `node --check skills/reusable-data-search/bin/search.mjs`: PASS.
-- `node --test tests/reusable-data-search.test.mjs`: PASS, 6 tests.
+- `node --test tests/pi-data-search.test.mjs`: PASS, 6 tests.
 - `node skills/reusable-data-search/bin/search.mjs --url https://example.com --json`: PASS, HTTP record returned with no failures.
 - `npm pack --dry-run`: PASS, package contains 8 intended files.
 - `git diff --check`: PASS.

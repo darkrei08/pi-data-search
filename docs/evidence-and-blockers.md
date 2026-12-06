@@ -4,7 +4,7 @@
 
 - Initial standalone source: `darkrei08/data-research-stack@346faba`, the pinned commit named by the publication task.
 - Current routing and local credential contract: `darkrei08/data-research-stack@bc5f836`, verified in the stack worktree.
-- Copied/adapted files: `skills/reusable-data-search/SKILL.md`, `skills/reusable-data-search/bin/search.mjs`, `skills/reusable-data-search/references/providers.md`, and `tests/reusable-data-search.test.mjs`.
+- Copied/adapted files: `skills/pi-data-search/SKILL.md`, `skills/pi-data-search/bin/search.mjs`, `skills/pi-data-search/references/providers.md`, and `tests/pi-data-search.test.mjs`.
 - The [Data Research Stack](https://github.com/darkrei08/data-research-stack) owns service deployment and provider infrastructure. This repository owns the reusable skill, zero-dependency helper, tests, and standalone documentation.
 - No stack services, credentials, browser profiles, compose files, volumes, or generated setup files were copied.
 
@@ -27,9 +27,9 @@ Only the zero-dependency helper performs automatic fallback: HTTP, then configur
 
 | Status | Exact command | Observed result |
 | --- | --- | --- |
-| PASS | `node --check skills/reusable-data-search/bin/search.mjs` | Exit 0; syntax valid. |
-| PASS | `node --test tests/reusable-data-search.test.mjs` | Exit 0; 6 tests passed, 0 failed, including provider-matrix completeness and non-overlap assertions. |
-| PASS | `node skills/reusable-data-search/bin/search.mjs --url https://example.com --json` | Exit 0; HTTP record returned canonical citation, retrieval time, fresh status, and no failures. |
+| PASS | `node --check skills/pi-data-search/bin/search.mjs` | Exit 0; syntax valid. |
+| PASS | `node --test tests/pi-data-search.test.mjs` | Exit 0; 6 tests passed, 0 failed, including provider-matrix completeness and non-overlap assertions. |
+| PASS | `node skills/pi-data-search/bin/search.mjs --url https://example.com --json` | Exit 0; HTTP record returned canonical citation, retrieval time, fresh status, and no failures. |
 | PASS | `git diff --check` | Exit 0; no whitespace errors. |
 | PASS | `npm pack --dry-run` | Package smoke completed; later constrained with `files` so repository scaffolding is excluded. |
 
