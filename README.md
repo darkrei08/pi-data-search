@@ -11,7 +11,7 @@ Clone the repository and install the skill for Pi:
 ```bash
 git clone https://github.com/darkrei08/pi-data-search.git
 cd pi-data-search
-ln -sfn "$PWD/skills/reusable-data-search" ~/.pi/agent/skills/reusable-data-search
+ln -sfn "$PWD/skills/pi-data-search" ~/.pi/agent/skills/pi-data-search
 ```
 
 Reload Pi after changing its skill configuration. The helper has no runtime dependencies. The package metadata also exposes it as `pi-data-search` when installed or linked with npm:
@@ -26,7 +26,7 @@ npm test
 Fetch a known public URL with bounded JSON evidence:
 
 ```bash
-node skills/reusable-data-search/bin/search.mjs \
+node skills/pi-data-search/bin/search.mjs \
   --url https://example.com \
   --max-results 10 --max-chars 12000 --json
 ```
@@ -45,10 +45,10 @@ For a known public URL, the helper attempts direct HTTP first. Configure the opt
 | `PLAYWRIGHT_URL` | unset | Full Playwright scrape endpoint |
 | `RESEARCH_ENABLE_PLAYWRIGHT` | unset | Must be `1` to enable the last fallback |
 
-Firecrawl MCP, Lightpanda, and BrowserOS are Pi integrations documented in [`providers.md`](skills/reusable-data-search/references/providers.md), not additional standalone services. BrowserOS authenticated use always requires explicit human authorization.
+Firecrawl MCP, Lightpanda, and BrowserOS are Pi integrations documented in [`providers.md`](skills/pi-data-search/references/providers.md), not additional standalone services. BrowserOS authenticated use always requires explicit human authorization.
 
 ## Skill behavior
 
 Use the skill for source discovery, technical documentation, GitHub research, and evidence-based comparisons. Preserve citations, freshness classification, canonical URL and content deduplication, bounded context, provider fallback, credential-safe errors, and explicit unavailable-provider failures.
 
-See [`docs/reusable-data-search.md`](docs/reusable-data-search.md) for the detailed workflow and [`docs/evidence-and-blockers.md`](docs/evidence-and-blockers.md) for pinned provenance and verification evidence.
+See [`docs/pi-data-search.md`](docs/pi-data-search.md) for the detailed workflow and [`docs/evidence-and-blockers.md`](docs/evidence-and-blockers.md) for pinned provenance and verification evidence.
