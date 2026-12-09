@@ -4,16 +4,27 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { readFileSync } from 'node:fs';
 import {
   canonicalizeUrl,
   classifySource,
   freshness,
   deduplicate,
   boundContext,
-} from '../skills/reusable-data-search/bin/search.mjs';
+} from '../skills/pi-data-search/bin/search.mjs';
 
 const execFileAsync = promisify(execFile);
-const cli = new URL('../skills/reusable-data-search/bin/search.mjs', import.meta.url);
+const cli = new URL('../skills/pi-data-search/bin/search.mjs', import.meta.url);
+const skillText = readFileSync(new URL('../skills/pi-data-search/SKILL.md', import.meta.url), 'utf8');
+const providerReferenceText = readFileSync(new URL('../skills/pi-data-search/references/providers.md', import.meta.url), 'utf8');
+
+function routeMatrix(markdown) {
+  const start = markdown.indexOf('## Deterministic route matrix');
+  const end = markdown.indexOf('\n## ', start + 1);
+  return markdown.slice(start, end === -1 ? undefined : end).split('\n')
+    .filter((line) => line.startsWith('| ') && !line.startsWith('| ---') && !line.startsWith('| Provider'))
+    .map((line) => line.split('|').slice(1, -1).map((cell) => cell.trim()));
+}
 
 async function listen(handler) {
   const server = createServer(handler);
@@ -25,6 +36,21 @@ async function listen(handler) {
 function close(server) {
   return new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }
+
+test('provider matrix is complete and has no duplicate automatic attempts', () => {
+  const rows = routeMatrix(providerReferenceText);
+  const providers = ['HTTP', 'Firecrawl', 'Crawl4AI', 'Lightpanda', 'BrowserOS', 'Playwright', 'Scrapling', 'Scrape_01'];
+  assert.deepEqual(rows.map((row) => row[0]), providers);
+  assert.ok(rows.every((row) => row.length === 6 && row.slice(1).every(Boolean)));
+  assert.deepEqual(
+    rows.filter((row) => row[5].startsWith('automatic:')).map((row) => [row[0], row[5]]),
+    [['HTTP', 'automatic: first'], ['Crawl4AI', 'automatic: second'], ['Playwright', 'automatic: final (opt-in)']],
+  );
+  assert.equal(new Set(rows.filter((row) => row[5].startsWith('automatic:')).map((row) => row[0])).size, 3);
+  assert.deepEqual(rows.filter((row) => row[5] === 'explicit only').map((row) => row[0]), ['Firecrawl', 'Lightpanda', 'BrowserOS', 'Scrapling', 'Scrape_01']);
+  assert.match(skillText, /The helper's only automatic fallback is `HTTP -> configured Crawl4AI -> opt-in Playwright`, once per provider and in that order\./);
+  assert.match(providerReferenceText, /Route selection is need-based, not a provider fan-out\./);
+});
 
 test('canonicalizes sources and reports freshness without guessing publication dates', () => {
   assert.equal(canonicalizeUrl('https://github.com/acme/repo?utm_source=x&b=2&a=1#readme'), 'https://github.com/acme/repo?a=1&b=2');

@@ -239,7 +239,7 @@ function parseArgs(argv) {
 if (import.meta.url === `file://${process.argv[1]}`) {
   try {
     const { urls, options } = parseArgs(process.argv.slice(2));
-    if (options.help) { console.log('Usage: node skills/reusable-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]'); process.exit(0); }
+    if (options.help) { console.log('Usage: node skills/pi-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]'); process.exit(0); }
     const result = await collect(urls, options);
     if (options.json) console.log(JSON.stringify(result, null, 2));
     else for (const record of result.records) console.log(`[${record.provider}] ${record.title}\n${record.citation.url}\n${record.text}\n`);

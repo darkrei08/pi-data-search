@@ -7,9 +7,9 @@
   "author": "darkrei08",
   "files": ["README.md", "docs", "skills", "tests", "package.json"],
   "bin": {
-    "pi-data-search": "./skills/reusable-data-search/bin/search.mjs"
+    "pi-data-search": "./skills/pi-data-search/bin/search.mjs"
   },
   "scripts": {
-    "test": "node --test tests/reusable-data-search.test.mjs"
+    "test": "node --test tests/pi-data-search.test.mjs"
   }
 }
