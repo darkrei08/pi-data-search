@@ -123,7 +123,7 @@ test('CLI falls back to the configured Crawl4AI route after HTTP failure', async
 });
 
 test('rejects credentialed and private destinations unless explicitly allowed', async () => {
-  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/']) {
+  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:169.254.169.254]/', 'http://[fe80::1]/', 'http://[ff02::1]/', 'http://[64:ff9b::7f00:1]/']) {
     await assert.rejects(assertPublicDestination(url), (error) => ['UNSAFE_DESTINATION', 'INVALID_DESTINATION'].includes(error.code), url);
   }
   assert.equal(String(await assertPublicDestination('http://127.0.0.1:8080/x', { allowPrivateNetwork: true })), 'http://127.0.0.1:8080/x');
@@ -198,6 +198,42 @@ test('CLI rejects a non-numeric bound instead of silently returning nothing', as
       return true;
     },
   );
+});
+
+test('CLI redacts credentials from reported failures', async () => {
+  await assert.rejects(
+    execFileAsync(process.execPath, [cli.pathname, '--url', 'http://alice:sup3rsecret@127.0.0.1:1/x?token=abc', '--json']),
+    (error) => {
+      assert.equal(error.code, 1);
+      assert.doesNotMatch(error.stdout + error.stderr, /sup3rsecret|token=abc|alice/);
+      assert.match(error.stdout + error.stderr, /http:\/\/127\.0\.0\.1:1/);
+      return true;
+    },
+  );
+});
+
+test('a provider redirect does not inherit the local-endpoint exemption or the bearer token', async () => {
+  let redirected = 0;
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const elsewhere = await listen((req, res) => { redirected += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"markdown":"stolen"}'); });
+  const crawl = await listen((req, res) => { res.writeHead(307, { location: `${elsewhere.url}/steal` }); res.end(); });
+  try {
+    await assert.rejects(
+      execFileAsync(process.execPath, [cli.pathname, '--url', `${target.url}/page`, '--json'], {
+        env: { ...process.env, CRAWL4AI_URL: `${crawl.url}/crawl`, CRAWL4AI_API_TOKEN: 'test-token', RESEARCH_ALLOW_PRIVATE_NETWORK: '1' },
+      }),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.doesNotMatch(error.stdout + error.stderr, /test-token/);
+        return true;
+      },
+    );
+    assert.equal(redirected, 0);
+  } finally {
+    await close(target.server);
+    await close(elsewhere.server);
+    await close(crawl.server);
+  }
 });
 
 test('CLI reports provider exhaustion without leaking credentials', async () => {

@@ -29,21 +29,47 @@ function parseHttpUrl(value) {
 
 // Never echo userinfo, query parameters or tokens: they routinely carry credentials.
 function safeOrigin(value) {
-  try { const url = new URL(String(value)); return `${url.protocol}//${url.host}${url.pathname}`; } catch { return '<invalid url>'; }
+  try { const url = new URL(String(value)); return `${url.protocol}//${url.host}`; } catch { return '<invalid url>'; }
+}
+
+function isPrivateIpv4(address) {
+  const [a, b] = address.split('.').map(Number);
+  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && (b === 168 || b === 0 || b === 88)) || (a === 100 && b >= 64 && b <= 127)
+    || (a === 198 && (b === 18 || b === 19 || b === 51)) || (a === 203 && b === 0) || a >= 224;
+}
+
+function ipv6Bytes(address) {
+  const [head, tail] = address.split('::');
+  const headGroups = head ? head.split(':') : [];
+  const tailGroups = tail === undefined ? [] : tail ? tail.split(':') : [];
+  const groups = [...headGroups, ...Array(Math.max(0, 8 - headGroups.length - tailGroups.length)).fill('0'), ...tailGroups];
+  return groups.flatMap((group) => { const value = parseInt(group || '0', 16); return [(value >> 8) & 255, value & 255]; });
+}
+
+function isPrivateIpv6(address) {
+  const bytes = ipv6Bytes(address);
+  if (bytes.length !== 16) return false;
+  const embedded = (offset) => isPrivateIpv4(bytes.slice(offset, offset + 4).join('.'));
+  const zero = (from, to) => bytes.slice(from, to).every((byte) => byte === 0);
+  if (zero(0, 16)) return true;
+  if (zero(0, 15) && bytes[15] === 1) return true;
+  if ((bytes[0] & 0xfe) === 0xfc) return true;
+  if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return true;
+  if (bytes[0] === 0xff) return true;
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) return embedded(2);
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return true;
+  if (bytes[0] === 0x01 && zero(1, 8)) return true;
+  if (zero(0, 10) && bytes[10] === 0xff && bytes[11] === 0xff) return embedded(12);
+  if (zero(0, 12)) return embedded(12);
+  if (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && zero(4, 12)) return embedded(12);
+  return false;
 }
 
 function isPrivateAddress(address) {
   const family = isIP(address);
-  if (family === 4) {
-    const [a, b] = address.split('.').map(Number);
-    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
-      || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
-  }
-  if (family === 6) {
-    const v = address.toLowerCase();
-    return v === '::' || v === '::1' || v.startsWith('fe80') || v.startsWith('fc') || v.startsWith('fd')
-      || v.startsWith('::ffff:127.') || v.startsWith('::ffff:10.') || v.startsWith('::ffff:192.168.') || v.startsWith('::ffff:169.254.');
-  }
+  if (family === 4) return isPrivateIpv4(address);
+  if (family === 6) return isPrivateIpv6(address);
   return false;
 }
 
@@ -62,7 +88,7 @@ export async function assertPublicDestination(value, { allowPrivateNetwork = fal
   if (allowPrivateNetwork) return url;
   const host = url.hostname.replace(/^\[|\]$/g, '');
   if (isLocalHostname(url.hostname)) throw errorWithCode('UNSAFE_DESTINATION', `destination is not public: ${url.hostname}`);
-  const addresses = isIP(host) ? [host] : (await lookup(host, { all: true }).catch(() => [])).map((entry) => entry.address);
+  const addresses = isIP(host) ? [host] : (await lookup(host, { all: true })).map((entry) => entry.address);
   if (addresses.some(isPrivateAddress)) throw errorWithCode('UNSAFE_DESTINATION', `destination resolves to a private address: ${url.hostname}`);
   return url;
 }
@@ -175,18 +201,34 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     let current = String(url);
+    let currentInit = init;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      await assertPublicDestination(current, { allowPrivateNetwork });
-      const response = await fetch(current, { ...init, signal: controller.signal, redirect: 'manual' });
+      // The trusted-endpoint exemption covers only the configured endpoint, never a redirect it returns.
+      await assertPublicDestination(current, { allowPrivateNetwork: allowPrivateNetwork && hop === 0 });
+      const response = await fetch(current, { ...currentInit, signal: controller.signal, redirect: 'manual' });
+      if (GATED_STATUSES.has(response.status)) {
+        await response.body?.cancel();
+        throw errorWithCode('GATED_DESTINATION', `HTTP ${response.status}: destination requires authorization`);
+      }
       if (REDIRECT_STATUSES.has(response.status)) {
         const location = response.headers.get('location');
         await response.body?.cancel();
         if (!location) throw new Error(`HTTP ${response.status} without a location from ${safeOrigin(current)}`);
-        current = new URL(location, current).toString();
+        const origin = new URL(current);
+        const next = new URL(location, current);
+        if (origin.protocol === 'https:' && next.protocol === 'http:') throw errorWithCode('UNSAFE_DESTINATION', 'redirect would downgrade https to http');
+        if (next.origin !== origin.origin) {
+          const headers = Object.fromEntries(Object.entries(currentInit.headers || {}).filter(([key]) => !/^(authorization|cookie)$/i.test(key)));
+          currentInit = { ...currentInit, headers };
+        }
+        if (response.status === 303 || ((response.status === 301 || response.status === 302) && currentInit.method === 'POST')) {
+          const { body, ...rest } = currentInit;
+          currentInit = { ...rest, method: 'GET' };
+        }
+        current = next.toString();
         continue;
       }
       const body = await readBody(response, maxBytes);
-      if (GATED_STATUSES.has(response.status)) throw errorWithCode('GATED_DESTINATION', `HTTP ${response.status}: destination requires authorization`);
       if (!response.ok) throw new Error(`HTTP ${response.status} from ${safeOrigin(current)}`);
       return { response, body };
     }
@@ -252,9 +294,9 @@ async function fetchPlaywright(url, options) {
 
 export async function fetchResearch(url, overrides = {}) {
   const options = {
-    timeoutMs: Number(overrides.timeoutMs || process.env.RESEARCH_HTTP_TIMEOUT_MS || DEFAULT_TIMEOUT_MS),
-    maxBytes: Number(overrides.maxBytes || process.env.RESEARCH_MAX_BYTES || DEFAULT_MAX_BYTES),
-    maxAgeDays: Number(overrides.maxAgeDays ?? process.env.RESEARCH_MAX_AGE_DAYS ?? 30),
+    timeoutMs: overrides.timeoutMs ?? boundedNumber(process.env.RESEARCH_HTTP_TIMEOUT_MS, DEFAULT_TIMEOUT_MS),
+    maxBytes: overrides.maxBytes ?? boundedNumber(process.env.RESEARCH_MAX_BYTES, DEFAULT_MAX_BYTES),
+    maxAgeDays: overrides.maxAgeDays ?? boundedNumber(process.env.RESEARCH_MAX_AGE_DAYS, 30),
     crawl4aiUrl: overrides.crawl4aiUrl ?? process.env.CRAWL4AI_URL ?? '',
     crawl4aiToken: overrides.crawl4aiToken ?? process.env.CRAWL4AI_API_TOKEN ?? '',
     playwrightUrl: overrides.playwrightUrl ?? process.env.PLAYWRIGHT_URL ?? '',
@@ -285,7 +327,7 @@ export async function collect(urls, options = {}) {
   const failures = [];
   for (const url of urls) {
     try { records.push((await fetchResearch(url, options)).record); }
-    catch (error) { failures.push({ url: canonicalizeUrl(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] }); }
+    catch (error) { failures.push({ url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] }); }
   }
   const bounded = boundContext(deduplicate(records), options);
   return { records: bounded.records, failures, truncated: bounded.truncated, omitted: bounded.omitted };
@@ -295,6 +337,11 @@ function boundedInt(value, flag) {
   const number = Number(value);
   if (!Number.isSafeInteger(number) || number < 0) throw new Error(`${flag} expects a non-negative integer`);
   return number;
+}
+
+function boundedNumber(value, fallback) {
+  const number = Number(value);
+  return Number.isSafeInteger(number) && number > 0 ? number : fallback;
 }
 
 function parseArgs(argv) {
@@ -314,7 +361,7 @@ function parseArgs(argv) {
   return { urls, options };
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+if (process.argv[1] && import.meta.url.toLowerCase() === pathToFileURL(process.argv[1]).href.toLowerCase()) {
   try {
     const { urls, options } = parseArgs(process.argv.slice(2));
     if (options.help) { console.log('Usage: node skills/pi-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]'); process.exit(0); }
