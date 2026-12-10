@@ -704,7 +704,13 @@ export async function fetchResearch(url, overrides = {}) {
   try {
     const parsed = parseHttpUrl(url);
     if (parsed.username || parsed.password) throw errorWithCode('UNSAFE_DESTINATION', 'destination must not embed credentials');
-    const addresses = await resolveDestination(parsed, { allowPrivateNetwork: options.allowPrivateNetwork, lookupImpl: options.lookupImpl, timeoutMs: options.timeoutMs });
+    // A collect() batch pins one validated answer per origin for the whole batch.
+    const batchCache = overrides.pinnedAddressCache instanceof Map ? overrides.pinnedAddressCache : null;
+    let addresses = batchCache?.get(parsed.origin);
+    if (!addresses) {
+      addresses = await resolveDestination(parsed, { allowPrivateNetwork: options.allowPrivateNetwork, lookupImpl: options.lookupImpl, timeoutMs: options.timeoutMs });
+      batchCache?.set(parsed.origin, addresses);
+    }
     pinnedAddresses = new Map([[parsed.origin, addresses]]);
   } catch (error) {
     error.attempts = [{ provider: 'http', code: error.code || 'INVALID_DESTINATION', error: safeFailureDescription(error) }];
@@ -760,9 +766,10 @@ function safeFailureDescription(error) {
 export async function collect(urls, options = {}) {
   const records = [];
   const failures = [];
+  const pinnedAddressCache = new Map();
   for (const url of urls) {
     try {
-      const { record, attempts } = await fetchResearch(url, options);
+      const { record, attempts } = await fetchResearch(url, { ...options, pinnedAddressCache });
       // A later provider answering does not erase the failed attempts before it.
       records.push({ ...record, attempts });
     } catch (error) { failures.push({ url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] }); }
