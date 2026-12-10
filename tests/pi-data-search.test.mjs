@@ -494,6 +494,10 @@ test('HTTP responses are classified instead of trusted', async () => {
     '/shell-header': { type: 'text/html', body: '<html><body><header>MyApp</header><div>Loading...</div><script src="/app.js"></script></body></html>' },
     '/xls': { type: 'application/vnd.ms-excel', body: 'binary spreadsheet payload' },
     '/docx': { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'PK\x03\x04binary document payload' },
+    '/docx-plain': { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'plain document payload without magic bytes' },
+    '/xlsx-plain': { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: 'plain spreadsheet payload without magic bytes' },
+    '/title-challenge-long': { type: 'text/html', body: `<html><head><title>Just a moment in history</title></head><body><p>${'A long essay paragraph. '.repeat(40)}</p></body></html>` },
+    '/title-challenge-short': { type: 'text/html', body: '<html><head><title>Just a moment...</title></head><body><p>Please wait while we check your browser.</p></body></html>' },
     '/error-array': { type: 'application/json', body: '[{"error":"not found","status":404}]' },
     '/login-noform': { type: 'text/html', body: `<html><body><h1>Sign in</h1><input type="password">${'Legal copy. '.repeat(200)}</body></html>` },
   };
@@ -540,6 +544,15 @@ test('HTTP responses are classified instead of trusted', async () => {
     });
     const article = await fetchResearch(`${fixture.url}/article`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
     assert.equal(article.record.provider, 'http');
+    const titleLong = await fetchResearch(`${fixture.url}/title-challenge-long`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(titleLong.record.provider, 'http');
+    assert.match(titleLong.record.title, /Just a moment in history/);
+    const crawlHitsBeforeTitle = crawlRequests;
+    await assert.rejects(fetchResearch(`${fixture.url}/title-challenge-short`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'CHALLENGE_PAGE');
+      return true;
+    });
+    assert.equal(crawlRequests, crawlHitsBeforeTitle);
     const emptyErrors = await fetchResearch(`${fixture.url}/json-empty-errors`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
     assert.equal(emptyErrors.record.provider, 'http');
     const docsDemo = await fetchResearch(`${fixture.url}/docs-demo`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
@@ -556,7 +569,7 @@ test('HTTP responses are classified instead of trusted', async () => {
       assert.equal(error.code, 'GATED_DESTINATION');
       return true;
     });
-    for (const path of ['/xls', '/docx']) {
+    for (const path of ['/xls', '/docx', '/docx-plain', '/xlsx-plain']) {
       await assert.rejects(fetchResearch(`${fixture.url}${path}`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
         assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT', path);
         return true;
