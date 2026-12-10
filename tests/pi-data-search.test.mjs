@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   canonicalizeUrl,
   classifySource,
@@ -17,7 +18,7 @@ import {
 } from '../skills/pi-data-search/bin/search.mjs';
 
 const execFileAsync = promisify(execFile);
-const cli = new URL('../skills/pi-data-search/bin/search.mjs', import.meta.url);
+const cli = fileURLToPath(new URL('../skills/pi-data-search/bin/search.mjs', import.meta.url));
 const skillText = readFileSync(new URL('../skills/pi-data-search/SKILL.md', import.meta.url), 'utf8');
 const providerReferenceText = readFileSync(new URL('../skills/pi-data-search/references/providers.md', import.meta.url), 'utf8');
 
@@ -153,7 +154,7 @@ test('CLI refuses a private destination before contacting it', async () => {
   const fixture = await listen((req, res) => { requests += 1; res.writeHead(200); res.end('should not be reached'); });
   try {
     await assert.rejects(
-      execFileAsync(process.execPath, [cli.pathname, '--url', `${fixture.url}/page`, '--json']),
+      execFileAsync(process.execPath, [cli, '--url', `${fixture.url}/page`, '--json']),
       (error) => {
         assert.equal(error.code, 1);
         assert.match(error.stderr, /unsafe_destination/);
@@ -205,7 +206,7 @@ test('does not follow a redirect to a credentialed URL or leak the credential', 
 
 test('CLI rejects a non-numeric bound instead of silently returning nothing', async () => {
   await assert.rejects(
-    execFileAsync(process.execPath, [cli.pathname, '--url', 'http://127.0.0.1:1/x', '--max-results', 'abc']),
+    execFileAsync(process.execPath, [cli, '--url', 'http://127.0.0.1:1/x', '--max-results', 'abc']),
     (error) => {
       assert.equal(error.code, 1);
       assert.match(error.stderr, /invalid_request/);
@@ -216,7 +217,7 @@ test('CLI rejects a non-numeric bound instead of silently returning nothing', as
 
 test('CLI redacts credentials from reported failures', async () => {
   await assert.rejects(
-    execFileAsync(process.execPath, [cli.pathname, '--url', 'http://alice:sup3rsecret@127.0.0.1:1/x?token=abc', '--json']),
+    execFileAsync(process.execPath, [cli, '--url', 'http://alice:sup3rsecret@127.0.0.1:1/x?token=abc', '--json']),
     (error) => {
       assert.equal(error.code, 1);
       assert.doesNotMatch(error.stdout + error.stderr, /sup3rsecret|token=abc|alice/);

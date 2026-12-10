@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import * as http from 'node:http';
 import * as https from 'node:https';
@@ -651,7 +652,14 @@ function parseArgs(argv) {
   return { urls, options };
 }
 
-if (process.argv[1] && import.meta.url.toLowerCase() === pathToFileURL(process.argv[1]).href.toLowerCase()) {
+// Resolve symlinks: an installed npm bin is a symlink, and argv[1] keeps that path
+// while import.meta.url is the real file. Without this the CLI would exit 0 silently.
+function entryHref() {
+  if (!process.argv[1]) return null;
+  try { return pathToFileURL(realpathSync(process.argv[1])).href; } catch { return pathToFileURL(process.argv[1]).href; }
+}
+
+if (entryHref() && import.meta.url.toLowerCase() === entryHref().toLowerCase()) {
   try {
     const { urls, options } = parseArgs(process.argv.slice(2));
     if (options.help) { console.log('Usage: node skills/pi-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]'); process.exit(0); }

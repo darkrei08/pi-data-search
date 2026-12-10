@@ -4,7 +4,9 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readFileSync } from 'node:fs';
+import { readFileSync, symlinkSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { collect, fetchResearch } from '../skills/pi-data-search/bin/search.mjs';
 
@@ -75,6 +77,20 @@ test('collect is deterministic apart from retrieval timestamps', async (t) => {
   const second = strip(await collect([`${target.url}/a`, `${target.url}/b`], { allowPrivateNetwork: true, crawl4aiUrl: '' }));
   assert.equal(first.records.length, 2);
   assert.deepEqual(first, second);
+});
+
+test('CLI works through a symlink like an installed npm bin', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-data-search-link-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const link = join(dir, 'pi-data-search');
+  try { symlinkSync(cli, link); } catch { t.skip('symlink unavailable on this platform'); return; }
+  const help = await execFileAsync(process.execPath, [link, '--help'], { timeout: 10_000 });
+  assert.match(help.stdout, /Usage:/);
+  await assert.rejects(execFileAsync(process.execPath, [link, '--bogus'], { timeout: 10_000 }), (error) => {
+    assert.equal(error.code, 1);
+    assert.match(error.stderr, /invalid_request/);
+    return true;
+  });
 });
 
 test('multi-URL collect separates records from failures', async (t) => {
