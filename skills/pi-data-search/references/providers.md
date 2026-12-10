@@ -19,9 +19,11 @@ Select one owner from this table based on the declared research need. The final 
 
 ## Escalation and unavailable providers
 
-Route selection is need-based, not a provider fan-out. The deterministic helper alone may try `HTTP -> configured Crawl4AI -> opt-in Playwright`, once per provider and in that order. Firecrawl is not a hidden helper fallback; Lightpanda uses a CDP adapter; BrowserOS uses an explicitly authorized interactive session; Scrapling uses direct MCP/UI extraction; and Scrape_01 owns persistent dataset work. Do not invoke two owners for the same need or retry an explicit route through an unrelated owner.
+Route selection is need-based, not a provider fan-out. The deterministic helper alone may try `HTTP -> configured Crawl4AI -> opt-in Playwright`, once per provider and in that order. A gated response (`401`, `403`, `407`, `429`) stops the helper chain instead of escalating, and so does an unsafe destination: target URLs must be public `http(s)` without embedded credentials, and every redirect hop is re-checked. Explicitly configured provider endpoints (`CRAWL4AI_URL`, `PLAYWRIGHT_URL`) are trusted configuration, so they may point at loopback; research targets stay public and there is no global private-network bypass. The helper resolves a destination once, checks every returned address, and pins the connection to those addresses; a provider endpoint may only follow same-origin redirects, and tests inject an explicit lookup or per-call option instead of an environment switch. Firecrawl is not a hidden helper fallback; Lightpanda uses a CDP adapter; BrowserOS uses an explicitly authorized interactive session; Scrapling uses direct MCP/UI extraction; and Scrape_01 owns persistent dataset work. Do not invoke two owners for the same need or retry an explicit route through an unrelated owner.
 
 If a selected provider is absent, disabled, unauthorized, or returns an error, retain the failure in `failures[].attempts` when the helper owns the attempt, or report the blocked explicit route without guessing a replacement. Continue only to the fallback named by the selected row. Never fabricate a result.
+
+Residual boundary: when Crawl4AI, Playwright or another provider fetches the target itself, that provider resolves the hostname independently. The helper's pinned lookup protects only the connections the helper makes, not a provider-managed browser or crawler.
 
 ## Evidence sources
 

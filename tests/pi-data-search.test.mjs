@@ -11,6 +11,9 @@ import {
   freshness,
   deduplicate,
   boundContext,
+  assertPublicDestination,
+  collect,
+  fetchResearch,
 } from '../skills/pi-data-search/bin/search.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -36,6 +39,8 @@ async function listen(handler) {
 function close(server) {
   return new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
 }
+
+const lookupReturning = (entries) => async () => entries;
 
 test('provider matrix is complete and has no duplicate automatic attempts', () => {
   const rows = routeMatrix(providerReferenceText);
@@ -73,16 +78,20 @@ test('deduplicates canonical URLs and repeated content, then bounds context', ()
   assert.equal(bounded.records.length, 1);
   assert.equal(bounded.records[0].text, 'same te…');
   assert.equal(bounded.truncated, true);
+  const colliding = deduplicate([
+    { url: 'https://example.test/p?token=redacted', title: 'P', text: 'first', provider: 'http' },
+    { url: 'https://example.test/p?token=redacted', title: 'P', text: 'second', provider: 'crawl4ai' },
+  ]);
+  assert.deepEqual(colliding.map((record) => record.text).sort(), ['first', 'second']);
 });
 
-test('CLI returns citations and freshness for a successful HTTP fetch', async () => {
+test('collect returns citations and freshness for a successful HTTP fetch', async () => {
   const fixture = await listen((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end('<html><head><title>Fixture docs</title></head><body><h1>Official answer</h1><p>Use the documented API.</p></body></html>');
   });
   try {
-    const { stdout } = await execFileAsync(process.execPath, [cli.pathname, '--url', `${fixture.url}/docs`, '--json'], { env: { ...process.env, CRAWL4AI_URL: '' } });
-    const result = JSON.parse(stdout);
+    const result = await collect([`${fixture.url}/docs`], { allowPrivateNetwork: true, crawl4aiUrl: '' });
     assert.equal(result.records.length, 1);
     assert.equal(result.records[0].provider, 'http');
     assert.equal(result.records[0].citation.url, `${fixture.url}/docs`);
@@ -93,7 +102,7 @@ test('CLI returns citations and freshness for a successful HTTP fetch', async ()
   }
 });
 
-test('CLI falls back to the configured Crawl4AI route after HTTP failure', async () => {
+test('falls back to the configured Crawl4AI route after HTTP failure', async () => {
   const target = await listen((req, res) => {
     res.writeHead(503, { 'content-type': 'text/plain' });
     res.end('unavailable');
@@ -108,36 +117,298 @@ test('CLI falls back to the configured Crawl4AI route after HTTP failure', async
     res.end(JSON.stringify({ results: [{ url: `${target.url}/page`, markdown: '# Crawled answer' }] }));
   });
   try {
-    const { stdout } = await execFileAsync(process.execPath, [cli.pathname, '--url', `${target.url}/page`, '--json'], {
-      env: { ...process.env, CRAWL4AI_URL: `${crawl.url}/crawl`, CRAWL4AI_API_TOKEN: 'test-token' },
-    });
-    const result = JSON.parse(stdout);
-    assert.equal(result.records[0].provider, 'crawl4ai');
-    assert.match(result.records[0].text, /Crawled answer/);
-    assert.doesNotMatch(stdout, /test-token/);
+    const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(record.provider, 'crawl4ai');
+    assert.match(record.text, /Crawled answer/);
+    assert.doesNotMatch(JSON.stringify(record), /test-token/);
   } finally {
     await close(target.server);
     await close(crawl.server);
   }
 });
 
-test('CLI reports provider exhaustion without leaking credentials', async () => {
+test('rejects credentialed and private destinations unless explicitly allowed', async () => {
+  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:169.254.169.254]/', 'http://[fe80::1]/', 'http://[ff02::1]/', 'http://[fc00::1]/', 'http://[fd12:3456:789a::1]/', 'http://[fec0::1]/', 'http://[64:ff9b::7f00:1]/', 'http://[2002:7f00:1::]/', 'http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/', 'http://[2001:2::1]/', 'http://[2001:10::1]/', 'http://[2001:20::1]/', 'http://[2001:1f:ffff::1]/', 'http://[2001:20:1000::1]/']) {
+    await assert.rejects(assertPublicDestination(url), (error) => ['UNSAFE_DESTINATION', 'INVALID_DESTINATION'].includes(error.code), url);
+  }
+  assert.equal(String(await assertPublicDestination('http://127.0.0.1:8080/x', { allowPrivateNetwork: true })), 'http://127.0.0.1:8080/x');
+  assert.equal(String(await assertPublicDestination('http://192.0.1.1/')), 'http://192.0.1.1/');
+  assert.equal(String(await assertPublicDestination('http://[2001:4860:4860::8888]/')), 'http://[2001:4860:4860::8888]/');
+  assert.equal(String(await assertPublicDestination('http://example.test/', { lookupImpl: lookupReturning([{ address: '93.184.216.34', family: 4 }]) })), 'http://example.test/');
+});
+
+test('fails closed on mixed, empty, malformed or failed DNS answers', async () => {
+  await assert.rejects(assertPublicDestination('http://mixed.test/', { lookupImpl: lookupReturning([{ address: '93.184.216.34', family: 4 }, { address: '127.0.0.1', family: 4 }]) }), (error) => error.code === 'UNSAFE_DESTINATION');
+  await assert.rejects(assertPublicDestination('http://v6-mixed.test/', { lookupImpl: lookupReturning([{ address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 }, { address: '::ffff:127.0.0.1', family: 6 }]) }), (error) => error.code === 'UNSAFE_DESTINATION');
+  await assert.rejects(assertPublicDestination('http://empty.test/', { lookupImpl: lookupReturning([]) }), (error) => error.code === 'UNSAFE_DESTINATION');
+  await assert.rejects(assertPublicDestination('http://malformed.test/', { lookupImpl: lookupReturning([{ address: 'not-an-ip', family: 4 }]) }), (error) => error.code === 'UNSAFE_DESTINATION');
+  await assert.rejects(assertPublicDestination('http://broken.test/', { lookupImpl: async () => { throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }); } }), (error) => error.code === 'DNS_FAILED');
+});
+
+test('CLI refuses a private destination before contacting it', async () => {
+  let requests = 0;
+  const fixture = await listen((req, res) => { requests += 1; res.writeHead(200); res.end('should not be reached'); });
+  try {
+    await assert.rejects(
+      execFileAsync(process.execPath, [cli.pathname, '--url', `${fixture.url}/page`, '--json']),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr, /unsafe_destination/);
+        return true;
+      },
+    );
+    assert.equal(requests, 0);
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('every gated status stops escalation with zero further provider calls', async () => {
+  let crawlRequests = 0;
+  const crawl = await listen((req, res) => { crawlRequests += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); });
+  try {
+    for (const status of [401, 403, 407, 429]) {
+      const target = await listen((req, res) => { res.writeHead(status); res.end('gated'); });
+      try {
+        await assert.rejects(fetchResearch(`${target.url}/private`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+          assert.equal(error.code, 'GATED_DESTINATION', String(status));
+          assert.doesNotMatch(JSON.stringify(error.attempts), /test-token/);
+          return true;
+        });
+      } finally {
+        await close(target.server);
+      }
+    }
+    assert.equal(crawlRequests, 0);
+  } finally {
+    await close(crawl.server);
+  }
+});
+
+test('does not follow a redirect to a credentialed URL or leak the credential', async () => {
+  const fixture = await listen((req, res) => {
+    res.writeHead(302, { location: 'http://user:sup3rsecret@127.0.0.1:1/next' });
+    res.end();
+  });
+  try {
+    await assert.rejects(fetchResearch(`${fixture.url}/start`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.doesNotMatch(error.message + JSON.stringify(error.attempts), /sup3rsecret/);
+      return true;
+    });
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('CLI rejects a non-numeric bound instead of silently returning nothing', async () => {
+  await assert.rejects(
+    execFileAsync(process.execPath, [cli.pathname, '--url', 'http://127.0.0.1:1/x', '--max-results', 'abc']),
+    (error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /invalid_request/);
+      return true;
+    },
+  );
+});
+
+test('CLI redacts credentials from reported failures', async () => {
+  await assert.rejects(
+    execFileAsync(process.execPath, [cli.pathname, '--url', 'http://alice:sup3rsecret@127.0.0.1:1/x?token=abc', '--json']),
+    (error) => {
+      assert.equal(error.code, 1);
+      assert.doesNotMatch(error.stdout + error.stderr, /sup3rsecret|token=abc|alice/);
+      assert.match(error.stderr, /unsafe_destination/);
+      return true;
+    },
+  );
+});
+
+test('connects only to the address the DNS validation approved', async () => {
+  let requests = 0;
+  const fixture = await listen((req, res) => { requests += 1; res.writeHead(200); res.end('must not be reached'); });
+  const port = new URL(fixture.url).port;
+  try {
+    await assert.rejects(
+      fetchResearch(`http://pinned.invalid:${port}/page`, { allowPrivateNetwork: true, crawl4aiUrl: '', lookupImpl: lookupReturning([{ address: '127.0.0.2', family: 4 }]) }),
+      (error) => {
+        assert.equal(error.code, 'PROVIDER_UNAVAILABLE');
+        assert.equal(error.attempts[0].code, 'ECONNREFUSED');
+        return true;
+      },
+    );
+    assert.equal(requests, 0);
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('a provider cross-origin redirect is rejected before another request or credential', async () => {
+  let redirected = 0;
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const elsewhere = await listen((req, res) => { redirected += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"markdown":"stolen"}'); });
+  const crawl = await listen((req, res) => { res.writeHead(307, { location: `${elsewhere.url}/steal` }); res.end(); });
+  try {
+    await assert.rejects(fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'UNSAFE_DESTINATION');
+      assert.doesNotMatch(error.message + JSON.stringify(error.attempts), /test-token/);
+      return true;
+    });
+    assert.equal(redirected, 0);
+  } finally {
+    await close(target.server);
+    await close(elsewhere.server);
+    await close(crawl.server);
+  }
+});
+
+test('a trusted provider endpoint keeps working across a same-origin redirect', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => {
+    if (req.url === '/crawl') { res.writeHead(303, { location: '/next' }); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ results: [{ url: `${target.url}/page`, markdown: '# Redirected answer' }] }));
+  });
+  try {
+    const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(record.provider, 'crawl4ai');
+    assert.match(record.text, /Redirected answer/);
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('a redirect chain over the hop limit fails deterministically', async () => {
+  const fixture = await listen((req, res) => {
+    const hop = Number(new URL(req.url, 'http://fixture').pathname.slice(2) || 0);
+    res.writeHead(302, { location: `/h${hop + 1}` });
+    res.end();
+  });
+  try {
+    await assert.rejects(fetchResearch(`${fixture.url}/h0`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'TOO_MANY_REDIRECTS');
+      return true;
+    });
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('a stalled provider times out and the connection is closed', async () => {
+  let markClosed;
+  const closed = new Promise((resolve) => { markClosed = resolve; });
+  const target = await listen((req) => { req.on('close', () => markClosed()); });
+  try {
+    const started = Date.now();
+    await assert.rejects(fetchResearch(`${target.url}/slow`, { allowPrivateNetwork: true, timeoutMs: 150, crawl4aiUrl: '', enablePlaywright: false }), (error) => {
+      assert.equal(error.code, 'PROVIDER_UNAVAILABLE');
+      assert.equal(error.attempts[0].code, 'TIMEOUT');
+      return true;
+    });
+    await Promise.race([closed, new Promise((resolve, reject) => setTimeout(() => reject(new Error('connection stayed open')), 2000))]);
+    assert.ok(Date.now() - started < 5000);
+  } finally {
+    await close(target.server);
+  }
+});
+
+test('malformed provider JSON stays credential-safe and bounded', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{"oops": "sup3rsecret-token"');
+  });
+  try {
+    await assert.rejects(fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      const attempts = error.attempts.find((attempt) => attempt.provider === 'crawl4ai');
+      assert.equal(attempts.code, 'MALFORMED_JSON');
+      assert.doesNotMatch(error.message + JSON.stringify(error.attempts), /sup3rsecret-token|test-token/);
+      return true;
+    });
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('citations mask sensitive query values but keep the rest of the identity', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ results: [{ url: `http://alice:sup3rsecret@127.0.0.1:${new URL(target.url).port}/page?page=2&token=sup3rsecret`, markdown: '# Answer' }] }));
+  });
+  try {
+    const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.match(record.citation.url, /page=2/);
+    for (const field of [record.url, record.title, record.citation.url, record.citation.title]) {
+      assert.doesNotMatch(field, /sup3rsecret|alice@/);
+    }
+    assert.match(record.citation.url, /token=/);
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('a trusted provider endpoint preserves method, body and credentials on 307 and 308', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  try {
+    for (const status of [307, 308]) {
+      const crawl = await listen(async (req, res) => {
+        if (req.url === '/crawl') { res.writeHead(status, { location: '/next' }); res.end(); return; }
+        assert.equal(req.method, 'POST', String(status));
+        assert.equal(req.headers.authorization, 'Bearer test-token');
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        assert.deepEqual(JSON.parse(body).urls, [`${target.url}/page`]);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ results: [{ url: `${target.url}/page`, markdown: '# Preserved' }] }));
+      });
+      try {
+        const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+        assert.match(record.text, /Preserved/);
+      } finally {
+        await close(crawl.server);
+      }
+    }
+  } finally {
+    await close(target.server);
+  }
+});
+
+test('a gated status survives an oversized or stalled body without escalating', async () => {
+  let crawlRequests = 0;
+  const crawl = await listen((req, res) => { crawlRequests += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); });
+  const oversized = await listen((req, res) => { res.on('error', () => {}); res.writeHead(401); res.write(Buffer.alloc(4096, 'x')); res.end(); });
+  const stalled = await listen((req, res) => { res.writeHead(403); res.flushHeaders(); });
+  try {
+    for (const target of [oversized, stalled]) {
+      const started = Date.now();
+      await assert.rejects(fetchResearch(`${target.url}/gated`, { allowPrivateNetwork: true, maxBytes: 1024, timeoutMs: 2000, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+        assert.equal(error.code, 'GATED_DESTINATION');
+        return true;
+      });
+      assert.ok(Date.now() - started < 1500);
+    }
+    assert.equal(crawlRequests, 0);
+  } finally {
+    await close(oversized.server);
+    await close(stalled.server);
+    await close(crawl.server);
+  }
+});
+
+test('reports provider exhaustion without leaking credentials', async () => {
   const target = await listen((req, res) => {
     res.writeHead(503);
     res.end('no');
   });
   try {
-    await assert.rejects(
-      execFileAsync(process.execPath, [cli.pathname, '--url', `${target.url}/page`, '--json'], {
-        env: { ...process.env, CRAWL4AI_URL: `${target.url}/crawl`, CRAWL4AI_API_TOKEN: 'secret-token', RESEARCH_ENABLE_PLAYWRIGHT: '0' },
-      }),
-      (error) => {
-        assert.equal(error.code, 1);
-        assert.doesNotMatch(error.stdout + error.stderr, /secret-token/);
-        assert.match(error.stdout + error.stderr, /provider_unavailable/);
-        return true;
-      },
-    );
+    await assert.rejects(fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${target.url}/crawl`, crawl4aiToken: 'secret-token', enablePlaywright: false }), (error) => {
+      assert.equal(error.code, 'PROVIDER_UNAVAILABLE');
+      assert.doesNotMatch(error.message + JSON.stringify(error.attempts), /secret-token/);
+      return true;
+    });
   } finally {
     await close(target.server);
   }
