@@ -14,12 +14,12 @@ const DNS_TIMEOUT_MS = 2_000;
 const MAX_REDIRECTS = 5;
 const TRACKING_PARAMS = new Set(['fbclid', 'gclid', 'ref', 'referrer']);
 // Values of these query parameters are masked in citations; the parameter name stays visible.
-const SENSITIVE_PARAMS = new Set(['access_token', 'token', 'api_key', 'apikey', 'api-key', 'api_token', 'x-api-key', 'key', 'access-key', 'access_key', 'secret', 'client_secret', 'password', 'passwd', 'auth', 'authorization', 'session', 'sessionid', 'sig', 'signature', 'id_token', 'refresh_token']);
+const SENSITIVE_PARAMS = new Set(['access_token', 'token', 'api_key', 'apikey', 'api-key', 'api_token', 'x-api-key', 'key', 'access-key', 'access_key', 'secret', 'client_secret', 'password', 'passwd', 'auth', 'authorization', 'session', 'sessionid', 'sig', 'signature', 'id_token', 'refresh_token', 'code', 'auth_code', 'access_code', 'session_token']);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 // A gated destination is an access decision, not a provider outage: escalate no further.
-const GATED_STATUSES = new Set([401, 403, 407, 429]);
-const STOP_CODES = new Set(['GATED_DESTINATION', 'UNSAFE_DESTINATION', 'CHALLENGE_PAGE']);
-const STOP_ERROR_NAMES = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page' };
+export const GATED_STATUSES = new Set([401, 403, 407, 429]);
+export const STOP_CODES = new Set(['GATED_DESTINATION', 'UNSAFE_DESTINATION', 'CHALLENGE_PAGE', 'UNSUPPORTED_FORMAT']);
+const STOP_ERROR_NAMES = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page', UNSUPPORTED_FORMAT: 'unsupported_format' };
 
 function errorWithCode(code, message) {
   const error = new Error(message);
@@ -111,7 +111,7 @@ function isPrivateIpv6(address) {
   if (bytes[0] === 0x5f && bytes[1] === 0x00) return true; // 5f00::/16 segment routing
   if (bytes[0] === 0x3f && bytes[1] === 0xff && (bytes[2] & 0xf0) === 0) return true; // 3fff::/20 documentation
   if (zero(0, 10) && bytes[10] === 0xff && bytes[11] === 0xff) return embedded(12); // ::ffff:0:0/96 IPv4-mapped
-  if (zero(0, 12)) return embedded(12); // ::/96 IPv4-compatible
+  if (zero(0, 12)) return true; // ::/96 IPv4-compatible (deprecated, not globally reachable)
   // Global unicast is 2000::/3; anything else (reserved, unallocated) is not public.
   if ((bytes[0] & 0xe0) !== 0x20) return true;
   return false;
@@ -131,22 +131,25 @@ function isLocalHostname(hostname) {
 
 // Resolves once and returns the addresses every later connection is pinned to, so a second
 // DNS answer cannot redirect the request. Empty, malformed or mixed answers fail closed.
-async function resolveDestination(url, { allowPrivateNetwork = false, lookupImpl = dnsLookup } = {}) {
+async function resolveDestination(url, { allowPrivateNetwork = false, lookupImpl = dnsLookup, timeoutMs } = {}) {
   const host = url.hostname.replace(/^\[|\]$/g, '');
   const literal = isIP(host);
   let entries;
   if (literal) entries = [{ address: host, family: literal }];
   else {
     if (!allowPrivateNetwork && isLocalHostname(url.hostname)) throw errorWithCode('UNSAFE_DESTINATION', `destination is not public: ${url.hostname}`);
+    if (timeoutMs !== undefined && timeoutMs <= 0) throw errorWithCode('TIMEOUT', `dns lookup timed out: ${url.hostname}`);
     let timer;
+    let timedOut = false;
     try {
       entries = await Promise.race([
         lookupImpl(host, { all: true, verbatim: true }),
-        new Promise((resolve) => { timer = setTimeout(() => resolve(null), DNS_TIMEOUT_MS); }),
+        new Promise((resolve) => { timer = setTimeout(() => { timedOut = true; resolve(null); }, Math.min(DNS_TIMEOUT_MS, timeoutMs > 0 ? timeoutMs : DNS_TIMEOUT_MS)); }),
       ]);
     } catch {
       throw errorWithCode('DNS_FAILED', `dns lookup failed: ${url.hostname}`);
     } finally { clearTimeout(timer); }
+    if (timedOut) throw errorWithCode('TIMEOUT', `dns lookup timed out: ${url.hostname}`);
   }
   if (!Array.isArray(entries) || entries.length === 0) throw errorWithCode('UNSAFE_DESTINATION', `destination did not resolve: ${url.hostname}`);
   const addresses = entries.map((entry) => {
@@ -187,10 +190,19 @@ function redactUrl(value) {
   const url = new URL(value);
   url.username = '';
   url.password = '';
-  for (const key of [...url.searchParams.keys()]) {
-    if (SENSITIVE_PARAMS.has(key.toLowerCase())) url.searchParams.set(key, '<redacted>');
+  for (const key of [...new Set(url.searchParams.keys())]) {
+    if (!SENSITIVE_PARAMS.has(key.toLowerCase())) continue;
+    const count = url.searchParams.getAll(key).length;
+    url.searchParams.delete(key);
+    for (let index = 0; index < count; index++) url.searchParams.append(key, '<redacted>');
   }
   return url.toString();
+}
+
+// Provider titles are free text: mask credential parameters in any URL they embed.
+function redactText(value) {
+  const urlsMasked = value.replace(/https?:\/\/[^\s"'<>]+/gi, (candidate) => { try { return redactUrl(candidate); } catch { return candidate; } });
+  return urlsMasked.replace(/([?&][A-Za-z0-9_-]*=)[^&\s"'<>]+/g, (match, prefix) => SENSITIVE_PARAMS.has(prefix.slice(1, -1).toLowerCase()) ? `${prefix}<redacted>` : match);
 }
 
 export function classifySource(value) {
@@ -248,8 +260,9 @@ export function deduplicate(records) {
     if (!byKey.has(record.url)) byKey.set(record.url, existing);
     existing.providers = [...new Set([...existing.providers, record.provider, ...(record.providers || [])].filter(Boolean))];
     // Only advertise an alias that actually resolves to this record.
-    if (byKey.get(record.url) === existing) existing.duplicateUrls = [...new Set([...(existing.duplicateUrls || []), record.url])];
-    if (record.attempts || existing.attempts) existing.attempts = [...(existing.attempts || []), ...(record.attempts || [])];
+    if (byKey.get(record.url) === existing && record.url !== existing.url) existing.duplicateUrls = [...new Set([...(existing.duplicateUrls || []), record.url])];
+    // Attempts describe failures before this record's provider for this URL; never import another URL's.
+    if (record.url === existing.url && (record.attempts || existing.attempts)) existing.attempts = [...(existing.attempts || []), ...(record.attempts || [])];
   }
   // Alias keys can point at the same record; keep one entry per record in first-seen order.
   return [...new Set(byKey.values())];
@@ -261,29 +274,44 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
   let truncated = false;
   for (const record of records.slice(0, Math.max(0, Number(maxResults) || 0))) {
     if (remaining <= 0) break; // omitted already reports the dropped records
+    // Fixed identity fields count against the same output budget as titles and text.
+    const fixedCost = (typeof record.url === 'string' ? record.url.length : 0)
+      + (typeof record.citation?.url === 'string' ? record.citation.url.length : 0)
+      + (Array.isArray(record.duplicateUrls) ? record.duplicateUrls.join('').length : 0)
+      + (record.attempts ? JSON.stringify(record.attempts).length : 0);
+    if (fixedCost > remaining) continue; // fixed fields alone exceed the budget: omit this record
+    remaining -= fixedCost;
+    // Titles are duplicated in citation.title, so both copies count against the budget.
+    const hasTitle = typeof record.title === 'string';
+    const hasCitationTitle = typeof record.citation?.title === 'string';
+    const rawTitle = hasTitle ? normalizeText(record.title) : hasCitationTitle ? normalizeText(record.citation.title) : '';
+    const titleCopies = (hasTitle ? 1 : 0) + (hasCitationTitle ? 1 : 0);
+    const titleClipped = rawTitle.length * titleCopies > remaining;
+    const title = titleClipped ? rawTitle.slice(0, Math.max(0, Math.floor(remaining / Math.max(1, titleCopies)))) : rawTitle;
+    remaining -= title.length * titleCopies;
     const text = normalizeText(record.text);
     const clipped = text.length > remaining;
-    const nextText = clipped ? `${text.slice(0, Math.max(0, remaining - 1))}…` : text;
-    result.push({ ...record, text: nextText });
+    const nextText = clipped ? (remaining > 0 ? `${text.slice(0, Math.max(0, remaining - 1))}…` : '') : text;
+    const bounded = { ...record, text: nextText };
+    if (hasTitle) bounded.title = title;
+    if (hasCitationTitle) bounded.citation = { ...record.citation, title };
+    result.push(bounded);
     remaining -= nextText.length;
     truncated ||= clipped;
   }
   return { records: result, truncated, omitted: Math.max(0, records.length - result.length) };
 }
 
-const BINARY_CONTENT_TYPE = /^(application\/(pdf|octet-stream|zip|gzip|vnd\.)|image\/|audio\/|video\/)/i;
+// Textual application types only; every other application/* (wasm, protobuf, fonts, archives) is binary.
+const TEXTUAL_CONTENT_TYPE = /^(text\/|application\/(json|xml|javascript|ecmascript|x-javascript|x-www-form-urlencoded|graphql|yaml|x-yaml|toml)$|.+\+(json|xml)$)/i;
 // Gate-specific strings may appear anywhere; a bare "captcha" needs structure and brevity.
 const CHALLENGE_STRONG = /just a moment|checking your browser|cf-challenge|verify you are human|enable javascript and cookies/i;
 const CHALLENGE_WEAK = /captcha/i;
 const LOGIN_PATTERN = /sign in|log in|login|password|authentication required|continue|username|forgot/i;
 
-function looksBinary(contentType, bytes) {
-  // Textual JSON/XML only: "openxmlformats" is a binary vendor type, not XML.
-  const essence = contentType.split(';')[0].trim();
-  const textual = essence === 'application/json' || essence === 'application/xml' || /\+(json|xml)$/.test(essence);
-  if (!textual && BINARY_CONTENT_TYPE.test(essence)) return true;
-  const b = bytes;
-  return (b.length >= 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) // %PDF
+function hasBinaryMagic(b) {
+  return (b.length >= 5 && b[0] === 0x7b && b[1] === 0x5c && b[2] === 0x72 && b[3] === 0x74 && b[4] === 0x66) // RTF
+    || (b.length >= 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) // %PDF
     || (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04) // ZIP
     || (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) // PNG
     || (b.length >= 4 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) // GIF
@@ -292,23 +320,63 @@ function looksBinary(contentType, bytes) {
     || (b.length >= 4 && b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0); // OLE document
 }
 
+function looksBinary(contentType, bytes) {
+  // "openxmlformats" is a binary vendor type, not XML: only +json/+xml suffixes stay textual.
+  const essence = (contentType || '').split(';')[0].trim();
+  if (essence && !TEXTUAL_CONTENT_TYPE.test(essence)) return true;
+  return hasBinaryMagic(bytes);
+}
+
 // Structural signals only: a short page is not rejected for being short.
 function classifyHtml({ html, text, title }) {
   const hasPasswordField = /<input[^>]+type=["']?password/i.test(html);
   const looksLikeShell = /<script/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html);
-  if (hasPasswordField && (LOGIN_PATTERN.test(text) || (/<form/i.test(html) && text.length < 400))) return 'login-wall';
+  if (hasPasswordField && (LOGIN_PATTERN.test(text) || /<form/i.test(html) || text.length < 400)) return 'login-wall';
+  if (/\b(log in|sign in)\s+(to\s+)?(read|continue|access|view|download|comment|post|proceed)\b/i.test(text)) return 'login-wall';
+  // Identity-provider pages often have no password field: a short form/auth page is still a gate.
+  if (text.length < 400 && LOGIN_PATTERN.test(text) && (/<form/i.test(html) || /href=["'][^"']*(login|sign-?in|auth)/i.test(html))) return 'login-wall';
+  if (/<form/i.test(html) && /(sign in|log in|authentication required|continue with (google|apple|microsoft|facebook|sso))/i.test(text)) return 'login-wall';
+  // A passwordless SSO page: sign-in title plus an auth link gates at any length.
+  if (/(login|sign in|log in)/i.test(title) && /(sign in|log in|authentication required)/i.test(text) && /href=["'][^"']*(login|sign-?in|auth)/i.test(html)) return 'login-wall';
+  if (/(login|sign in|log in)/i.test(title) && text.length < 400 && /(continue|sign in|log in|login|google|apple|microsoft|sso|oauth|authentication)/i.test(text)) return 'login-wall';
+  // Bare SSO pages have no article structure: an auth link plus sign-in wording gates at any length.
+  if (!/<(main|article)\b/i.test(html) && /href=["'][^"']*(login|sign-?in|auth)/i.test(html) && /(sign in|log in)/i.test(text)) return 'login-wall';
   // A gate title is decisive on a short page or when the HTML carries challenge markers;
   // the same words in a long essay are not.
   const challengeMarkers = /cf-challenge|challenge-platform|_cf_chl|ray id|turnstile/i.test(html);
   if (/attention required|just a moment|checking your browser|cf-challenge/i.test(title) && (text.length < 600 || challengeMarkers)) return 'challenge';
   if (text.length < 600 && CHALLENGE_STRONG.test(text)) return 'challenge';
+  // Two independent challenge signals gate at any length; a single mention in a long essay does not.
+  const strongSignals = [/just a moment/i, /checking your browser/i, /cf-challenge/i, /verify you are human/i, /enable javascript and cookies/i].filter((pattern) => pattern.test(text)).length;
+  if (strongSignals >= 2) return 'challenge';
+  // Imperative challenge phrases gate when prominent (early or repeated); a single late mention in an article does not.
+  const imperativeHits = [/verify you are human/i, /enable javascript and cookies/i, /checking your browser/i].filter((pattern) => pattern.test(text)).length;
+  const imperativeCount = (text.match(/verify you are human|enable javascript and cookies|checking your browser/gi) || []).length;
+  if (imperativeHits >= 1 && (imperativeCount >= 2 || [/verify you are human/i, /enable javascript and cookies/i, /checking your browser/i].some((pattern) => pattern.test(text.slice(0, 300))))) return 'challenge';
+  if (text.length < 400 && /(\bcaptcha\b[^.!?\n]{0,30}\b(required|verify|complete|solve)\b|\b(complete|verify|solve)\b[^.!?\n]{0,30}\bcaptcha\b)/i.test(text)) return 'challenge';
   if (CHALLENGE_WEAK.test(text) && text.length < 600 && (/<form/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html) || challengeMarkers)) return 'challenge';
   if (/\b(loading|please wait)\b/i.test(text) && text.length < 60 && looksLikeShell) return 'js-shell';
+  // htmlText includes the <title>: a shell whose only text is its title has no body content.
+  const bodyText = title ? normalizeText(text.replace(title, '')) : text;
+  if (looksLikeShell && !bodyText) return 'js-shell';
   if (!text) {
     if (/<script[^>]+src=/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html)) return 'js-shell';
     return 'empty';
   }
   return 'content';
+}
+
+// Provider-extracted text has no markup left to classify, so gates are detected from
+// the title and text shape alone. A gate stops escalation like a gated status.
+function assertNotGate(text, title = '') {
+  const kind = classifyHtml({ html: '', text, title });
+  if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'provider returned a challenge page');
+  if (kind === 'login-wall') throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
+  if (text.length < 600 && /(sign in|log in|authentication required)/i.test(title) && LOGIN_PATTERN.test(text)) throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
+  if (text.length < 400 && /^(authentication required|sign in|log in|login required|access denied|unauthorized)\b/i.test(text.trim())) throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
+  if (text.length < 400 && /\b(log in|sign in)\s+(to\s+)?(continue|access|view|download|proceed|read|comment|post|with|using|via)\b/i.test(text.slice(0, 200))) throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
+  if (/(sign in|log in|login)/i.test(title) && /(sign in|log in|authentication required|continue with|oauth|sso)/i.test(text)) throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
+  if (text.length < 600 && /(login|sign in|log in|authentication)/i.test(title) && /(authentication required|sign in|log in|login|unauthorized|access denied)/i.test(text)) throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
 }
 
 function hasValue(value) {
@@ -317,11 +385,28 @@ function hasValue(value) {
   return Boolean(value);
 }
 
+// An application error envelope that reports an access decision is a gate, not an outage.
+function jsonGate(payload) {
+  if (!payload || typeof payload !== 'object') return false;
+  if (Array.isArray(payload)) return payload.some((entry) => jsonGate(entry));
+  const hints = [];
+  const collect = (value) => {
+    if (typeof value === 'string') hints.push(value);
+    else if (Array.isArray(value)) value.forEach(collect);
+    else if (value && typeof value === 'object') { collect(value.message); collect(value.error); collect(value.detail); }
+  };
+  collect(payload.error); collect(payload.errors); collect(payload.message); collect(payload.detail); collect(payload.status);
+  const hint = hints.join(' ');
+  const statuses = [payload.status, payload.status_code, payload.error?.status, payload.error?.status_code];
+  return statuses.some((value) => GATED_STATUSES.has(Number(value))) || /(auth|unauthor|forbidden|login|credential|access denied|permission|too many requests|rate.?limit|quota)/i.test(hint);
+}
+
 function jsonError(payload) {
-  if (Array.isArray(payload)) return payload.length > 0 && payload.every((entry) => entry && typeof entry === 'object' && (hasValue(entry.error) || hasValue(entry.errors) || entry.status === 'error'));
+  if (Array.isArray(payload)) return payload.length > 0 && payload.every((entry) => entry && typeof entry === 'object' && (hasValue(entry.error) || hasValue(entry.errors) || entry.status === 'error' || jsonGate(entry)));
   if (!payload || typeof payload !== 'object') return false;
   return hasValue(payload.error) || hasValue(payload.errors) || payload.success === false || payload.ok === false
-    || payload.status === 'error' || (typeof payload.status === 'number' && payload.status >= 400);
+    || payload.status === 'error' || (typeof payload.status === 'number' && payload.status >= 400)
+    || (Number.isFinite(Number(payload.status_code)) && Number(payload.status_code) >= 400);
 }
 
 function payloadText(payload) {
@@ -331,6 +416,7 @@ function payloadText(payload) {
   for (const key of ['text', 'content', 'markdown', 'body']) {
     if (typeof payload[key] === 'string' && payload[key].trim()) return payload[key];
   }
+  if (Array.isArray(payload.results) && payload.results.length === 0) return '';
   return JSON.stringify(payload);
 }
 
@@ -384,7 +470,20 @@ function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
       let size = 0;
       res.on('data', (chunk) => {
         size += chunk.length;
-        if (size > maxBytes) { res.destroy(); finish(reject, errorWithCode('RESPONSE_TOO_LARGE', `response exceeds ${maxBytes} bytes`)); return; }
+        if (size > maxBytes) {
+          res.destroy();
+          // A binary document over the size limit is unsupported, not a provider outage.
+          const headParts = [];
+          let headLength = 0;
+          for (const part of [...chunks, chunk]) {
+            if (headLength >= 8) break;
+            headParts.push(part.subarray(0, 8 - headLength));
+            headLength += headParts[headParts.length - 1].length;
+          }
+          const binary = looksBinary(res.headers['content-type'] || '', Buffer.concat(headParts));
+          finish(reject, binary ? errorWithCode('UNSUPPORTED_FORMAT', 'response is a binary document') : errorWithCode('RESPONSE_TOO_LARGE', `response exceeds ${maxBytes} bytes`));
+          return;
+        }
         chunks.push(chunk);
       });
       res.on('end', () => {
@@ -409,10 +508,11 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
     let currentInit = { ...init };
     // Trusted provider endpoints may reach private addresses, but only on their own origin.
     const trustedOrigin = allowPrivateNetwork ? current.origin : null;
+    const credentialed = Object.keys(init.headers || {}).some((key) => /^(authorization|cookie)$/i.test(key));
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       if (current.username || current.password) throw errorWithCode('UNSAFE_DESTINATION', 'destination must not embed credentials');
       const trusted = trustedOrigin !== null && current.origin === trustedOrigin;
-      const addresses = await resolveDestination(current, { allowPrivateNetwork: trusted, lookupImpl });
+      const addresses = await resolveDestination(current, { allowPrivateNetwork: trusted, lookupImpl, timeoutMs: deadline - Date.now() });
       const response = await pinnedRequest(current, currentInit, { addresses, timeoutMs: deadline - Date.now(), maxBytes, signal: controller.signal });
       if (GATED_STATUSES.has(response.status)) throw errorWithCode('GATED_DESTINATION', `HTTP ${response.status}: destination requires authorization`);
       if (REDIRECT_STATUSES.has(response.status)) {
@@ -423,7 +523,7 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
         if (!/^https?:$/.test(next.protocol)) throw errorWithCode('UNSAFE_DESTINATION', 'redirect must stay on http or https');
         if (current.protocol === 'https:' && next.protocol === 'http:') throw errorWithCode('UNSAFE_DESTINATION', 'redirect would downgrade https to http');
         // A provider endpoint only follows its own origin; never send its credentials or body elsewhere.
-        if (trustedOrigin !== null && next.origin !== current.origin) throw errorWithCode('UNSAFE_DESTINATION', 'provider redirect left its configured origin');
+        if ((trustedOrigin !== null || credentialed) && next.origin !== current.origin) throw errorWithCode('UNSAFE_DESTINATION', 'credentialed redirect left its origin');
         if (next.origin !== current.origin) {
           const headers = Object.fromEntries(Object.entries(currentInit.headers || {}).filter(([key]) => !/^(authorization|cookie)$/i.test(key)));
           currentInit = { ...currentInit, headers };
@@ -448,7 +548,7 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
 function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays, updatedAt = null }) {
   // Every identity field is masked, not only the citation: an empty title falls back to the URL.
   const canonicalUrl = redactUrl(canonicalizeUrl(url));
-  const displayTitle = normalizeText(title) || canonicalUrl;
+  const displayTitle = redactText(normalizeText(title) || canonicalUrl);
   return {
     url: canonicalUrl,
     title: displayTitle,
@@ -458,6 +558,7 @@ function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays, u
     retrievedAt,
     freshness: freshness({ updatedAt, maxAgeDays }),
     retrieval: retrievalAge({ retrievedAt }),
+    duplicateUrls: [],
     citation: { url: canonicalUrl, title: displayTitle, retrievedAt },
   };
 }
@@ -478,8 +579,11 @@ function markdownText(value) {
 // Crawl4AI answers with a results array; a result is evidence only when it is
 // successful and belongs to the URL that was requested.
 function crawlPayload(payload, requestedUrl) {
-  if (payload && !Array.isArray(payload) && payload.success === false) throw errorWithCode('PROVIDER_FAILED', 'crawl4ai reported an unsuccessful crawl');
+  if (payload && !Array.isArray(payload) && jsonGate(payload)) throw errorWithCode('GATED_DESTINATION', 'crawl4ai response is gated');
   const candidates = Array.isArray(payload) ? payload : Array.isArray(payload?.results) ? payload.results : [payload];
+  // A gated status anywhere in the results is an access decision and wins over failure flags.
+  if (candidates.some((entry) => entry && (GATED_STATUSES.has(Number(entry.status_code)) || jsonGate(entry)))) throw errorWithCode('GATED_DESTINATION', 'crawl4ai result is gated');
+  if (payload && !Array.isArray(payload) && jsonError(payload)) throw errorWithCode('PROVIDER_FAILED', 'crawl4ai reported an error');
   if (!candidates.length || candidates.every((entry) => !entry)) throw errorWithCode('EMPTY_CONTENT', 'crawl4ai returned no results');
   const wanted = canonicalizeUrl(requestedUrl);
   const matched = candidates.find((entry) => {
@@ -488,10 +592,18 @@ function crawlPayload(payload, requestedUrl) {
   });
   const item = matched || (candidates.length === 1 && !candidates[0]?.url ? candidates[0] : null);
   if (!item) throw errorWithCode('URL_MISMATCH', 'crawl4ai returned a different source URL');
+  if (GATED_STATUSES.has(item.status_code)) throw errorWithCode('GATED_DESTINATION', 'crawl4ai result is gated');
   if (item.success === false) throw errorWithCode('PROVIDER_FAILED', 'crawl4ai reported an unsuccessful result');
+  if (jsonGate(item)) throw errorWithCode('GATED_DESTINATION', 'crawl4ai result is gated');
+  if (jsonError(item) || (Number.isFinite(Number(item.status_code)) && Number(item.status_code) >= 400)) throw errorWithCode('PROVIDER_FAILED', 'crawl4ai result carries an error');
   const text = markdownText(item.markdown) || markdownText(item)
     || [item.content, item.text].find((value) => typeof value === 'string' && value.trim())
     || (typeof item.html === 'string' ? htmlText(item.html) : '');
+  if (typeof item.html === 'string') {
+    const kind = classifyHtml({ html: item.html, text, title: item.title || item.metadata?.title || '' });
+    if (kind === 'login-wall') throw errorWithCode('GATED_DESTINATION', 'crawl4ai result is an authentication page');
+    if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'crawl4ai result is a challenge page');
+  }
   if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'crawl4ai returned no text');
   return { url: matched ? item.url : requestedUrl, title: item.title || item.metadata?.title || '', text };
 }
@@ -501,21 +613,27 @@ async function fetchHttp(url, options) {
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   const finalUrl = response.url || url;
   const updatedAt = response.headers.get('last-modified');
+  if (looksBinary(contentType, response.raw || Buffer.alloc(0))) throw errorWithCode('UNSUPPORTED_FORMAT', 'http returned a binary document');
   if (!body.trim()) throw errorWithCode('EMPTY_CONTENT', 'http returned an empty body');
   let jsonPayload;
   let isJson = false;
   if (contentType.includes('json') || /^[\[{]/.test(body.trimStart())) {
     try { jsonPayload = JSON.parse(body); isJson = true; } catch {
-      if (contentType.includes('json')) throw errorWithCode('MALFORMED_JSON', 'http returned malformed JSON');
+      if (contentType.includes('json')) {
+        if (hasBinaryMagic(response.raw || Buffer.alloc(0))) throw errorWithCode('UNSUPPORTED_FORMAT', 'http returned a binary document');
+        throw errorWithCode('MALFORMED_JSON', 'http returned malformed JSON');
+      }
     }
   }
   if (isJson) {
-    if (jsonError(jsonPayload)) throw errorWithCode('PROVIDER_FAILED', 'http JSON response is an application-level error');
+    if (jsonGate(jsonPayload)) throw errorWithCode('GATED_DESTINATION', 'http JSON response is an access gate');
+    const entries = Array.isArray(jsonPayload) ? jsonPayload : Array.isArray(jsonPayload?.results) ? jsonPayload.results : [];
+    if (entries.some((entry) => jsonGate(entry))) throw errorWithCode('GATED_DESTINATION', 'http JSON response is an access gate');
+    if (jsonError(jsonPayload) || entries.some((entry) => jsonError(entry))) throw errorWithCode('PROVIDER_FAILED', 'http JSON response is an application-level error');
     const text = payloadText(jsonPayload);
     if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'http JSON response carried no text');
     return providerRecord({ url: finalUrl, provider: 'http', title: jsonPayload?.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays, updatedAt });
   }
-  if (looksBinary(contentType, response.raw || Buffer.alloc(0))) throw errorWithCode('UNSUPPORTED_FORMAT', 'http returned a binary document');
   const title = htmlTitle(body);
   const text = htmlText(body);
   const kind = classifyHtml({ html: body, text, title });
@@ -548,9 +666,16 @@ async function fetchPlaywright(url, options) {
   }, { ...options, allowPrivateNetwork: true });
   const payload = parseJson(body, 'playwright');
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw errorWithCode('PROVIDER_FAILED', 'playwright returned an invalid payload');
-  if (payload.error || payload.success === false) throw errorWithCode('PROVIDER_FAILED', 'playwright reported an error');
+  if (GATED_STATUSES.has(payload.status_code)) throw errorWithCode('GATED_DESTINATION', 'playwright result is gated');
+  if (jsonGate(payload)) throw errorWithCode('GATED_DESTINATION', 'playwright result is gated');
+  if ((Number.isFinite(Number(payload.status_code)) && Number(payload.status_code) >= 400) || payload.error || payload.success === false) throw errorWithCode('PROVIDER_FAILED', 'playwright reported an error');
   if (payload.url && canonicalizeUrl(payload.url) !== canonicalizeUrl(url)) throw errorWithCode('URL_MISMATCH', 'playwright returned a different source URL');
   const text = typeof payload.text === 'string' ? payload.text : typeof payload.markdown === 'string' ? payload.markdown : '';
+  if (typeof payload.html === 'string') {
+    const kind = classifyHtml({ html: payload.html, text, title: payload.title || '' });
+    if (kind === 'login-wall') throw errorWithCode('GATED_DESTINATION', 'playwright result is an authentication page');
+    if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'playwright result is a challenge page');
+  }
   if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'playwright returned no text');
   return providerRecord({ url, provider: 'playwright', title: payload.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
 }
@@ -568,13 +693,22 @@ export async function fetchResearch(url, overrides = {}) {
     allowPrivateNetwork: overrides.allowPrivateNetwork ?? false,
     lookupImpl: overrides.lookupImpl ?? dnsLookup,
   };
-  await assertPublicDestination(url, { allowPrivateNetwork: options.allowPrivateNetwork, lookupImpl: options.lookupImpl });
+  const startedAt = Date.now();
+  try {
+    await assertPublicDestination(url, { allowPrivateNetwork: options.allowPrivateNetwork, lookupImpl: options.lookupImpl, timeoutMs: options.timeoutMs });
+  } catch (error) {
+    error.attempts = [{ provider: 'http', code: error.code || 'INVALID_DESTINATION', error: safeFailureDescription(error) }];
+    throw error;
+  }
+  // The per-request deadline covers validation DNS plus the http body reads.
+  const httpOptions = { ...options, timeoutMs: Math.max(1, options.timeoutMs - (Date.now() - startedAt)) };
   const attempts = [];
   let stopped = null;
   for (const [provider, fn] of [['http', fetchHttp], ['crawl4ai', fetchCrawl4ai], ['playwright', fetchPlaywright]]) {
     try {
-      const record = await fn(url, options);
+      const record = await fn(url, provider === 'http' ? httpOptions : options);
       if (!record.text) throw errorWithCode('EMPTY_CONTENT', `${provider} returned no text`);
+      assertNotGate(record.text, record.title);
       return { record, attempts };
     } catch (error) {
       attempts.push({ provider, code: error.code || 'PROVIDER_FAILED', error: safeFailureDescription(error) });
@@ -649,7 +783,7 @@ function parseArgs(argv) {
     else if (arg === '--max-age-days') options.maxAgeDays = boundedInt(argv[++i], '--max-age-days');
     else if (arg === '--json') options.json = true;
     else if (arg === '--help') options.help = true;
-    else throw new Error(`unknown option: ${arg}`);
+    else throw new Error('unknown option');
   }
   if (!options.help && !urls.length) throw new Error('usage: search.mjs --url <http(s)://...> [--url <...>] [--json]');
   return { urls, options };
@@ -673,14 +807,15 @@ if (entry && (import.meta.url.toLowerCase() === entry.toLowerCase() || import.me
     if (options.json) console.log(JSON.stringify(result, null, 2));
     else for (const record of result.records) console.log(`[${record.provider}] ${record.title}\n${record.citation.url}\n${record.text}\n`);
     if (!result.records.length && result.failures.length) {
-      const error = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page' }[result.failures[0].code] || 'provider_unavailable';
+      const error = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page', UNSUPPORTED_FORMAT: 'unsupported_format' }[result.failures[0].code] || 'provider_unavailable';
       if (!options.json) console.error(JSON.stringify({ error, failures: result.failures }, null, 2));
       else console.error(JSON.stringify({ error, failures: result.failures }));
       process.exitCode = 1;
     }
   } catch (error) {
-    const named = { PROVIDER_UNAVAILABLE: 'provider_unavailable', GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page', INVALID_DESTINATION: 'invalid_request' };
-    const output = { error: named[error.code] || 'invalid_request', message: error.message };
+    const named = { PROVIDER_UNAVAILABLE: 'provider_unavailable', GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page', UNSUPPORTED_FORMAT: 'unsupported_format', INVALID_DESTINATION: 'invalid_request' };
+    const message = error.code ? safeFailureDescription(error) : error.message.startsWith('usage:') ? error.message : 'invalid request';
+    const output = { error: named[error.code] || 'invalid_request', message };
     if (error.attempts) output.attempts = error.attempts;
     console.error(JSON.stringify(output));
     process.exitCode = 1;
