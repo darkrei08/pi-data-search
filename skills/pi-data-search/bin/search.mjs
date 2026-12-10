@@ -499,10 +499,12 @@ function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
   });
 }
 
-async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = DEFAULT_MAX_BYTES, allowPrivateNetwork = false, lookupImpl = dnsLookup } = {}) {
+async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = DEFAULT_MAX_BYTES, allowPrivateNetwork = false, lookupImpl = dnsLookup, pinnedAddresses } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   const deadline = Date.now() + timeoutMs;
+  // Addresses validated for an origin are reused across its redirect hops (no TOCTOU re-resolution).
+  const addressCache = new Map(pinnedAddresses || []);
   try {
     let current = parseHttpUrl(url);
     let currentInit = { ...init };
@@ -512,7 +514,11 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
       if (current.username || current.password) throw errorWithCode('UNSAFE_DESTINATION', 'destination must not embed credentials');
       const trusted = trustedOrigin !== null && current.origin === trustedOrigin;
-      const addresses = await resolveDestination(current, { allowPrivateNetwork: trusted, lookupImpl, timeoutMs: deadline - Date.now() });
+      let addresses = addressCache.get(current.origin);
+      if (!addresses) {
+        addresses = await resolveDestination(current, { allowPrivateNetwork: trusted, lookupImpl, timeoutMs: deadline - Date.now() });
+        addressCache.set(current.origin, addresses);
+      }
       const response = await pinnedRequest(current, currentInit, { addresses, timeoutMs: deadline - Date.now(), maxBytes, signal: controller.signal });
       if (GATED_STATUSES.has(response.status)) throw errorWithCode('GATED_DESTINATION', `HTTP ${response.status}: destination requires authorization`);
       if (REDIRECT_STATUSES.has(response.status)) {
@@ -694,14 +700,18 @@ export async function fetchResearch(url, overrides = {}) {
     lookupImpl: overrides.lookupImpl ?? dnsLookup,
   };
   const startedAt = Date.now();
+  let pinnedAddresses;
   try {
-    await assertPublicDestination(url, { allowPrivateNetwork: options.allowPrivateNetwork, lookupImpl: options.lookupImpl, timeoutMs: options.timeoutMs });
+    const parsed = parseHttpUrl(url);
+    if (parsed.username || parsed.password) throw errorWithCode('UNSAFE_DESTINATION', 'destination must not embed credentials');
+    const addresses = await resolveDestination(parsed, { allowPrivateNetwork: options.allowPrivateNetwork, lookupImpl: options.lookupImpl, timeoutMs: options.timeoutMs });
+    pinnedAddresses = new Map([[parsed.origin, addresses]]);
   } catch (error) {
     error.attempts = [{ provider: 'http', code: error.code || 'INVALID_DESTINATION', error: safeFailureDescription(error) }];
     throw error;
   }
   // The per-request deadline covers validation DNS plus the http body reads.
-  const httpOptions = { ...options, timeoutMs: Math.max(1, options.timeoutMs - (Date.now() - startedAt)) };
+  const httpOptions = { ...options, timeoutMs: Math.max(1, options.timeoutMs - (Date.now() - startedAt)), pinnedAddresses };
   const attempts = [];
   let stopped = null;
   for (const [provider, fn] of [['http', fetchHttp], ['crawl4ai', fetchCrawl4ai], ['playwright', fetchPlaywright]]) {
