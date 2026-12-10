@@ -123,7 +123,7 @@ test('falls back to the configured Crawl4AI route after HTTP failure', async () 
 });
 
 test('rejects credentialed and private destinations unless explicitly allowed', async () => {
-  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:169.254.169.254]/', 'http://[fe80::1]/', 'http://[ff02::1]/', 'http://[64:ff9b::7f00:1]/', 'http://[2002:7f00:1::]/', 'http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/']) {
+  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:169.254.169.254]/', 'http://[fe80::1]/', 'http://[ff02::1]/', 'http://[fc00::1]/', 'http://[fd12:3456:789a::1]/', 'http://[fec0::1]/', 'http://[64:ff9b::7f00:1]/', 'http://[2002:7f00:1::]/', 'http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/', 'http://[2001:2::1]/', 'http://[2001:10::1]/', 'http://[2001:20::1]/']) {
     await assert.rejects(assertPublicDestination(url), (error) => ['UNSAFE_DESTINATION', 'INVALID_DESTINATION'].includes(error.code), url);
   }
   assert.equal(String(await assertPublicDestination('http://127.0.0.1:8080/x', { allowPrivateNetwork: true })), 'http://127.0.0.1:8080/x');
@@ -334,10 +334,60 @@ test('citations mask sensitive query values but keep the rest of the identity', 
   try {
     const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
     assert.match(record.citation.url, /page=2/);
-    assert.doesNotMatch(record.citation.url, /sup3rsecret/);
+    for (const field of [record.url, record.title, record.citation.url, record.citation.title]) {
+      assert.doesNotMatch(field, /sup3rsecret/);
+    }
     assert.match(record.citation.url, /token=/);
   } finally {
     await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('a trusted provider endpoint preserves method, body and credentials on 307 and 308', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  try {
+    for (const status of [307, 308]) {
+      const crawl = await listen(async (req, res) => {
+        if (req.url === '/crawl') { res.writeHead(status, { location: '/next' }); res.end(); return; }
+        assert.equal(req.method, 'POST', String(status));
+        assert.equal(req.headers.authorization, 'Bearer test-token');
+        let body = '';
+        for await (const chunk of req) body += chunk;
+        assert.deepEqual(JSON.parse(body).urls, [`${target.url}/page`]);
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ results: [{ url: `${target.url}/page`, markdown: '# Preserved' }] }));
+      });
+      try {
+        const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+        assert.match(record.text, /Preserved/);
+      } finally {
+        await close(crawl.server);
+      }
+    }
+  } finally {
+    await close(target.server);
+  }
+});
+
+test('a gated status survives an oversized or stalled body without escalating', async () => {
+  let crawlRequests = 0;
+  const crawl = await listen((req, res) => { crawlRequests += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); });
+  const oversized = await listen((req, res) => { res.on('error', () => {}); res.writeHead(401); res.write(Buffer.alloc(4096, 'x')); res.end(); });
+  const stalled = await listen((req, res) => { res.writeHead(403); res.flushHeaders(); });
+  try {
+    for (const target of [oversized, stalled]) {
+      const started = Date.now();
+      await assert.rejects(fetchResearch(`${target.url}/gated`, { allowPrivateNetwork: true, maxBytes: 1024, timeoutMs: 2000, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+        assert.equal(error.code, 'GATED_DESTINATION');
+        return true;
+      });
+      assert.ok(Date.now() - started < 1500);
+    }
+    assert.equal(crawlRequests, 0);
+  } finally {
+    await close(oversized.server);
+    await close(stalled.server);
     await close(crawl.server);
   }
 });

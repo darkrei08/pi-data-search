@@ -90,9 +90,14 @@ function isPrivateIpv6(address) {
   if (zero(0, 15) && bytes[15] === 1) return true; // ::1 loopback
   if ((bytes[0] & 0xfe) === 0xfc) return true; // fc00::/7 unique local
   if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0x80) return true; // fe80::/10 link local
+  if (bytes[0] === 0xfe && (bytes[1] & 0xc0) === 0xc0) return true; // fec0::/10 deprecated site-local
   if (bytes[0] === 0xff) return true; // ff00::/8 multicast
   if (bytes[0] === 0x20 && bytes[1] === 0x02) return embedded(2); // 2002::/16 6to4 carries IPv4
   if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return true; // 2001:db8::/32 documentation
+  if (bytes[0] === 0x20 && bytes[1] === 0x01) {
+    if (bytes[2] === 0x00 && bytes[3] === 0x02 && zero(4, 6)) return true; // 2001:2::/48 benchmarking
+    if (bytes[2] === 0x00 && (bytes[3] === 0x10 || bytes[3] === 0x20) && (bytes[4] & 0xf0) === 0) return true; // 2001:10::/28 and 2001:20::/28 ORCHID
+  }
   if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00) return true; // 2001::/32 Teredo
   if (bytes[0] === 0x01 && zero(1, 8)) return true; // 100::/64 discard-only
   if (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b) {
@@ -277,6 +282,15 @@ function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
     let settled = false;
     const finish = (fn, value) => { if (!settled) { settled = true; fn(value); } };
     const req = client.request(url, { method: init.method || 'GET', headers, lookup: pinnedLookup, signal }, (res) => {
+      const status = res.statusCode || 0;
+      const headers = { get: (name) => res.headers[String(name).toLowerCase()] ?? null };
+      // Only a successful body is needed; a gated or redirect body must never delay or mask the status.
+      if (status < 200 || status >= 300) {
+        res.on('error', () => {});
+        finish(resolve, { status, headers, body: '', url: url.toString() });
+        res.destroy();
+        return;
+      }
       const chunks = [];
       let size = 0;
       res.on('data', (chunk) => {
@@ -285,8 +299,8 @@ function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
         chunks.push(chunk);
       });
       res.on('end', () => finish(resolve, {
-        status: res.statusCode || 0,
-        headers: { get: (name) => res.headers[String(name).toLowerCase()] ?? null },
+        status,
+        headers,
         body: Buffer.concat(chunks).toString('utf8'),
         url: url.toString(),
       }));
@@ -345,16 +359,18 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
 }
 
 function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays }) {
-  const canonicalUrl = canonicalizeUrl(url);
+  // Every identity field is masked, not only the citation: an empty title falls back to the URL.
+  const canonicalUrl = redactUrl(canonicalizeUrl(url));
+  const displayTitle = normalizeText(title) || canonicalUrl;
   return {
     url: canonicalUrl,
-    title: normalizeText(title) || canonicalUrl,
+    title: displayTitle,
     text: normalizeText(text),
     provider,
     sourceType: classifySource(canonicalUrl),
     retrievedAt,
     freshness: freshness({ retrievedAt, maxAgeDays }),
-    citation: { url: redactUrl(canonicalUrl), title: normalizeText(title) || canonicalUrl, retrievedAt },
+    citation: { url: canonicalUrl, title: displayTitle, retrievedAt },
   };
 }
 
