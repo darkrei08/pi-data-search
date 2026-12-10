@@ -96,7 +96,8 @@ function isPrivateIpv6(address) {
   if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return true; // 2001:db8::/32 documentation
   if (bytes[0] === 0x20 && bytes[1] === 0x01) {
     if (bytes[2] === 0x00 && bytes[3] === 0x02 && zero(4, 6)) return true; // 2001:2::/48 benchmarking
-    if (bytes[2] === 0x00 && (bytes[3] === 0x10 || bytes[3] === 0x20) && (bytes[4] & 0xf0) === 0) return true; // 2001:10::/28 and 2001:20::/28 ORCHID
+    if (bytes[2] === 0x00 && (bytes[3] & 0xf0) === 0x10) return true; // 2001:10::/28 ORCHID
+    if (bytes[2] === 0x00 && (bytes[3] & 0xf0) === 0x20) return true; // 2001:20::/28 ORCHIDv2
   }
   if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x00 && bytes[3] === 0x00) return true; // 2001::/32 Teredo
   if (bytes[0] === 0x01 && zero(1, 8)) return true; // 100::/64 discard-only
@@ -166,6 +167,9 @@ export async function assertPublicDestination(value, options = {}) {
 
 export function canonicalizeUrl(value) {
   const url = parseHttpUrl(value);
+  // Userinfo is always a credential, never part of the resource identity.
+  url.username = '';
+  url.password = '';
   url.hash = '';
   for (const key of [...url.searchParams.keys()]) {
     if (key.toLowerCase().startsWith('utm_') || TRACKING_PARAMS.has(key.toLowerCase())) url.searchParams.delete(key);
@@ -176,6 +180,8 @@ export function canonicalizeUrl(value) {
 
 function redactUrl(value) {
   const url = new URL(value);
+  url.username = '';
+  url.password = '';
   for (const key of [...url.searchParams.keys()]) {
     if (SENSITIVE_PARAMS.has(key.toLowerCase())) url.searchParams.set(key, '<redacted>');
   }
@@ -215,12 +221,14 @@ export function deduplicate(records) {
   const byFingerprint = new Map();
   for (const input of records) {
     const record = { ...input, url: canonicalizeUrl(input.url) };
-    const key = byKey.has(record.url) ? record.url : `text:${textFingerprint(record.text)}`;
-    const existing = byKey.get(record.url) || byFingerprint.get(key);
+    const fingerprint = `text:${textFingerprint(record.text)}`;
+    // A masked URL can collide for different content: keep both texts under a distinct key.
+    const key = byKey.has(record.url) && textFingerprint(byKey.get(record.url).text) !== textFingerprint(record.text) ? `${record.url}#${fingerprint}` : record.url;
+    const existing = byFingerprint.get(fingerprint) || byKey.get(key);
     if (!existing) {
       record.providers = [...new Set([record.provider, ...(record.providers || [])].filter(Boolean))];
-      byKey.set(record.url, record);
-      byFingerprint.set(`text:${textFingerprint(record.text)}`, record);
+      byKey.set(key, record);
+      byFingerprint.set(fingerprint, record);
       continue;
     }
     existing.providers = [...new Set([...existing.providers, record.provider, ...(record.providers || [])].filter(Boolean))];
