@@ -132,12 +132,14 @@ test('falls back to the configured Crawl4AI route after HTTP failure', async () 
 });
 
 test('rejects credentialed and private destinations unless explicitly allowed', async () => {
-  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:169.254.169.254]/', 'http://[fe80::1]/', 'http://[ff02::1]/', 'http://[fc00::1]/', 'http://[fd12:3456:789a::1]/', 'http://[fec0::1]/', 'http://[64:ff9b::7f00:1]/', 'http://[2002:7f00:1::]/', 'http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/', 'http://[2001:2::1]/', 'http://[2001:10::1]/', 'http://[2001:20::1]/', 'http://[2001:1f:ffff::1]/', 'http://[2001:20:1000::1]/']) {
+  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://192.0.0.1/', 'http://192.0.0.170/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:169.254.169.254]/', 'http://[fe80::1]/', 'http://[ff02::1]/', 'http://[fc00::1]/', 'http://[fd12:3456:789a::1]/', 'http://[fec0::1]/', 'http://[64:ff9b::7f00:1]/', 'http://[2002:7f00:1::]/', 'http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/', 'http://[2001:2::1]/', 'http://[2001:10::1]/', 'http://[2001:20::1]/', 'http://[2001:1f:ffff::1]/', 'http://[2001:20:1000::1]/', 'http://[0:1::1]/', 'http://[4000::1]/']) {
     await assert.rejects(assertPublicDestination(url), (error) => ['UNSAFE_DESTINATION', 'INVALID_DESTINATION'].includes(error.code), url);
   }
   assert.equal(String(await assertPublicDestination('http://127.0.0.1:8080/x', { allowPrivateNetwork: true })), 'http://127.0.0.1:8080/x');
   assert.equal(String(await assertPublicDestination('http://192.0.1.1/')), 'http://192.0.1.1/');
+  assert.equal(String(await assertPublicDestination('http://192.0.0.9/')), 'http://192.0.0.9/');
   assert.equal(String(await assertPublicDestination('http://[2001:4860:4860::8888]/')), 'http://[2001:4860:4860::8888]/');
+  assert.equal(String(await assertPublicDestination('http://[2606:4700:4700::1111]/')), 'http://[2606:4700:4700::1111]/');
   assert.equal(String(await assertPublicDestination('http://example.test/', { lookupImpl: lookupReturning([{ address: '93.184.216.34', family: 4 }]) })), 'http://example.test/');
 });
 
@@ -339,10 +341,10 @@ test('citations mask sensitive query values but keep the rest of the identity', 
   const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
   const crawl = await listen((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ results: [{ url: `http://alice:sup3rsecret@127.0.0.1:${new URL(target.url).port}/page?page=2&token=sup3rsecret`, markdown: '# Answer' }] }));
+    res.end(JSON.stringify({ results: [{ url: `http://alice:sup3rsecret@127.0.0.1:${new URL(target.url).port}/page?page=2&token=sup3rsecret&key=sup3rsecret&api-key=sup3rsecret`, markdown: '# Answer' }] }));
   });
   try {
-    const { record } = await fetchResearch(`${target.url}/page?page=2&token=sup3rsecret`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    const { record } = await fetchResearch(`${target.url}/page?page=2&token=sup3rsecret&key=sup3rsecret&api-key=sup3rsecret`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
     assert.match(record.citation.url, /page=2/);
     for (const field of [record.url, record.title, record.citation.url, record.citation.title]) {
       assert.doesNotMatch(field, /sup3rsecret|alice@/);

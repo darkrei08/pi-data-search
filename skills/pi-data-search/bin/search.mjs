@@ -14,7 +14,7 @@ const DNS_TIMEOUT_MS = 2_000;
 const MAX_REDIRECTS = 5;
 const TRACKING_PARAMS = new Set(['fbclid', 'gclid', 'ref', 'referrer']);
 // Values of these query parameters are masked in citations; the parameter name stays visible.
-const SENSITIVE_PARAMS = new Set(['access_token', 'token', 'api_key', 'apikey', 'secret', 'client_secret', 'password', 'passwd', 'auth', 'authorization', 'session', 'sessionid', 'sig', 'signature', 'id_token', 'refresh_token']);
+const SENSITIVE_PARAMS = new Set(['access_token', 'token', 'api_key', 'apikey', 'api-key', 'api_token', 'x-api-key', 'key', 'access-key', 'access_key', 'secret', 'client_secret', 'password', 'passwd', 'auth', 'authorization', 'session', 'sessionid', 'sig', 'signature', 'id_token', 'refresh_token']);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 // A gated destination is an access decision, not a provider outage: escalate no further.
 const GATED_STATUSES = new Set([401, 403, 407, 429]);
@@ -40,10 +40,11 @@ function safeOrigin(value) {
 }
 
 function isPrivateIpv4(address) {
-  const [a, b, c] = address.split('.').map(Number);
+  const [a, b, c, d] = address.split('.').map(Number);
   return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
     || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19)) || a >= 224
-    || (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 198 && b === 51 && c === 100)
+    // 192.0.0.0/24 is IETF protocol assignments (not globally reachable) except the .9/.10 anycast services.
+    || (a === 192 && b === 0 && ((c === 0 && d !== 9 && d !== 10) || c === 2)) || (a === 198 && b === 51 && c === 100)
     || (a === 203 && b === 0 && c === 113) || (a === 192 && b === 88 && c === 99);
 }
 
@@ -111,6 +112,8 @@ function isPrivateIpv6(address) {
   if (bytes[0] === 0x3f && bytes[1] === 0xff && (bytes[2] & 0xf0) === 0) return true; // 3fff::/20 documentation
   if (zero(0, 10) && bytes[10] === 0xff && bytes[11] === 0xff) return embedded(12); // ::ffff:0:0/96 IPv4-mapped
   if (zero(0, 12)) return embedded(12); // ::/96 IPv4-compatible
+  // Global unicast is 2000::/3; anything else (reserved, unallocated) is not public.
+  if ((bytes[0] & 0xe0) !== 0x20) return true;
   return false;
 }
 
@@ -659,7 +662,10 @@ function entryHref() {
   try { return pathToFileURL(realpathSync(process.argv[1])).href; } catch { return pathToFileURL(process.argv[1]).href; }
 }
 
-if (entryHref() && import.meta.url.toLowerCase() === entryHref().toLowerCase()) {
+// Accept the raw path too: --preserve-symlinks-main keeps import.meta.url on the symlink.
+const entry = entryHref();
+const rawEntry = process.argv[1] ? pathToFileURL(process.argv[1]).href : null;
+if (entry && (import.meta.url.toLowerCase() === entry.toLowerCase() || import.meta.url.toLowerCase() === rawEntry.toLowerCase())) {
   try {
     const { urls, options } = parseArgs(process.argv.slice(2));
     if (options.help) { console.log('Usage: node skills/pi-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]'); process.exit(0); }
