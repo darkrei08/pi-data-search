@@ -29,7 +29,7 @@ Only the zero-dependency helper performs automatic fallback: HTTP, then configur
 | --- | --- | --- |
 | PASS | `node --check skills/pi-data-search/bin/search.mjs` | Exit 0; syntax valid. |
 | PASS | `node --test tests/pi-data-search.test.mjs` | Exit 0; 6 tests passed, 0 failed, including provider-matrix completeness and non-overlap assertions. |
-| PASS | `node skills/pi-data-search/bin/search.mjs --url https://example.com --json` | Exit 0; HTTP record returned canonical citation, retrieval time, fresh status, and no failures. |
+| PASS | `node skills/pi-data-search/bin/search.mjs --url https://example.com --json` | Exit 0; HTTP record returned canonical citation, retrieval age and source freshness kept separate, and no failures. |
 | PASS | `git diff --check` | Exit 0; no whitespace errors. |
 | PASS | `npm pack --dry-run` | Package smoke completed; later constrained with `files` so repository scaffolding is excluded. |
 

@@ -24,7 +24,7 @@ node skills/pi-data-search/bin/search.mjs \
 | --- | --- | --- |
 | `RESEARCH_HTTP_TIMEOUT_MS` | `10000` | Per-provider request timeout |
 | `RESEARCH_MAX_BYTES` | `2000000` | Maximum response bytes before parsing |
-| `RESEARCH_MAX_AGE_DAYS` | `30` | Freshness threshold when no publication/update date is available |
+| `RESEARCH_MAX_AGE_DAYS` | `30` | Freshness threshold for a source publication/update date; retrieval age is reported separately in `retrieval.ageDays` |
 | `CRAWL4AI_URL` | unset | Full Crawl4AI endpoint, normally `http://127.0.0.1:11235/crawl` in the stack |
 | `CRAWL4AI_API_TOKEN` | unset | Crawl4AI bearer token; keep it in ignored environment configuration |
 | `PLAYWRIGHT_URL` | unset | Full Playwright endpoint, normally `http://127.0.0.1:3000/scrape` in the stack |
@@ -53,7 +53,7 @@ Only the zero-dependency helper performs automatic fallback, and its route is ex
 - **Technical documentation**: prefer an official documentation URL or Context7 when available. Record the library/version and retrieval time.
 - **GitHub**: prefer repository, release, issue, or source URLs. Keep canonical URLs and distinguish source facts from inferred behavior.
 - **Comparisons**: collect at least two independent canonical sources, deduplicate them, record disagreements, and cite every conclusion.
-- **Freshness**: `fresh` means the retrieved or known source date is within `RESEARCH_MAX_AGE_DAYS`; `stale` means older; `unknown` means no trustworthy date. Do not silently treat unknown as fresh.
+- **Freshness**: `fresh` means the source publication/update date is within `RESEARCH_MAX_AGE_DAYS`; `stale` means older; `unknown` means no trustworthy source date. Retrieval age is a separate field (`retrieval.ageDays`): a recent retrieval never makes a source look recently published. Do not silently treat unknown as fresh.
 - **Fallback**: follow only the selected matrix row. For helper-owned URLs, use HTTP, then configured Crawl4AI, then opt-in Playwright once each; explicit Firecrawl, Lightpanda, BrowserOS, Scrapling, and Scrape_01 routes do not become automatic attempts. If a provider is unavailable, preserve its attempt error and continue without inventing evidence.
 
 ## Output contract

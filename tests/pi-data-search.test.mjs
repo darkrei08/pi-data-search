@@ -5,6 +5,7 @@ import { once } from 'node:events';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import {
   canonicalizeUrl,
   classifySource,
@@ -17,7 +18,7 @@ import {
 } from '../skills/pi-data-search/bin/search.mjs';
 
 const execFileAsync = promisify(execFile);
-const cli = new URL('../skills/pi-data-search/bin/search.mjs', import.meta.url);
+const cli = fileURLToPath(new URL('../skills/pi-data-search/bin/search.mjs', import.meta.url));
 const skillText = readFileSync(new URL('../skills/pi-data-search/SKILL.md', import.meta.url), 'utf8');
 const providerReferenceText = readFileSync(new URL('../skills/pi-data-search/references/providers.md', import.meta.url), 'utf8');
 
@@ -61,7 +62,9 @@ test('canonicalizes sources and reports freshness without guessing publication d
   assert.equal(canonicalizeUrl('https://github.com/acme/repo?utm_source=x&b=2&a=1#readme'), 'https://github.com/acme/repo?a=1&b=2');
   assert.equal(classifySource('https://github.com/acme/repo/blob/main/README.md'), 'github');
   assert.equal(classifySource('https://docs.example.test/api'), 'documentation');
-  assert.deepEqual(freshness({ retrievedAt: '2026-10-27T00:00:00Z', now: '2026-10-27T01:00:00Z', maxAgeDays: 1 }), { status: 'fresh', ageDays: 0 });
+  assert.deepEqual(freshness({ retrievedAt: '2026-10-27T00:00:00Z', now: '2026-10-27T01:00:00Z', maxAgeDays: 1 }), { status: 'unknown', ageDays: null });
+  assert.deepEqual(freshness({ publishedAt: '2026-10-27T00:00:00Z', now: '2026-10-27T01:00:00Z', maxAgeDays: 1 }), { status: 'fresh', ageDays: 0 });
+  assert.deepEqual(freshness({ publishedAt: '2026-09-01T00:00:00Z', now: '2026-10-27T01:00:00Z', maxAgeDays: 30 }), { status: 'stale', ageDays: 56 });
   assert.deepEqual(freshness({ retrievedAt: null, now: '2026-10-27T01:00:00Z', maxAgeDays: 1 }), { status: 'unknown', ageDays: null });
 });
 
@@ -95,7 +98,8 @@ test('collect returns citations and freshness for a successful HTTP fetch', asyn
     assert.equal(result.records.length, 1);
     assert.equal(result.records[0].provider, 'http');
     assert.equal(result.records[0].citation.url, `${fixture.url}/docs`);
-    assert.equal(result.records[0].freshness.status, 'fresh');
+    assert.equal(result.records[0].freshness.status, 'unknown');
+    assert.equal(result.records[0].retrieval.ageDays, 0);
     assert.match(result.records[0].text, /Official answer/);
   } finally {
     await close(fixture.server);
@@ -128,12 +132,14 @@ test('falls back to the configured Crawl4AI route after HTTP failure', async () 
 });
 
 test('rejects credentialed and private destinations unless explicitly allowed', async () => {
-  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:169.254.169.254]/', 'http://[fe80::1]/', 'http://[ff02::1]/', 'http://[fc00::1]/', 'http://[fd12:3456:789a::1]/', 'http://[fec0::1]/', 'http://[64:ff9b::7f00:1]/', 'http://[2002:7f00:1::]/', 'http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/', 'http://[2001:2::1]/', 'http://[2001:10::1]/', 'http://[2001:20::1]/', 'http://[2001:1f:ffff::1]/', 'http://[2001:20:1000::1]/']) {
+  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://192.0.0.1/', 'http://192.0.0.170/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:169.254.169.254]/', 'http://[fe80::1]/', 'http://[ff02::1]/', 'http://[fc00::1]/', 'http://[fd12:3456:789a::1]/', 'http://[fec0::1]/', 'http://[64:ff9b::7f00:1]/', 'http://[2002:7f00:1::]/', 'http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/', 'http://[2001:2::1]/', 'http://[2001:10::1]/', 'http://[2001:20::1]/', 'http://[2001:1f:ffff::1]/', 'http://[2001:20:1000::1]/', 'http://[0:1::1]/', 'http://[4000::1]/']) {
     await assert.rejects(assertPublicDestination(url), (error) => ['UNSAFE_DESTINATION', 'INVALID_DESTINATION'].includes(error.code), url);
   }
   assert.equal(String(await assertPublicDestination('http://127.0.0.1:8080/x', { allowPrivateNetwork: true })), 'http://127.0.0.1:8080/x');
   assert.equal(String(await assertPublicDestination('http://192.0.1.1/')), 'http://192.0.1.1/');
+  assert.equal(String(await assertPublicDestination('http://192.0.0.9/')), 'http://192.0.0.9/');
   assert.equal(String(await assertPublicDestination('http://[2001:4860:4860::8888]/')), 'http://[2001:4860:4860::8888]/');
+  assert.equal(String(await assertPublicDestination('http://[2606:4700:4700::1111]/')), 'http://[2606:4700:4700::1111]/');
   assert.equal(String(await assertPublicDestination('http://example.test/', { lookupImpl: lookupReturning([{ address: '93.184.216.34', family: 4 }]) })), 'http://example.test/');
 });
 
@@ -150,7 +156,7 @@ test('CLI refuses a private destination before contacting it', async () => {
   const fixture = await listen((req, res) => { requests += 1; res.writeHead(200); res.end('should not be reached'); });
   try {
     await assert.rejects(
-      execFileAsync(process.execPath, [cli.pathname, '--url', `${fixture.url}/page`, '--json']),
+      execFileAsync(process.execPath, [cli, '--url', `${fixture.url}/page`, '--json']),
       (error) => {
         assert.equal(error.code, 1);
         assert.match(error.stderr, /unsafe_destination/);
@@ -202,7 +208,7 @@ test('does not follow a redirect to a credentialed URL or leak the credential', 
 
 test('CLI rejects a non-numeric bound instead of silently returning nothing', async () => {
   await assert.rejects(
-    execFileAsync(process.execPath, [cli.pathname, '--url', 'http://127.0.0.1:1/x', '--max-results', 'abc']),
+    execFileAsync(process.execPath, [cli, '--url', 'http://127.0.0.1:1/x', '--max-results', 'abc']),
     (error) => {
       assert.equal(error.code, 1);
       assert.match(error.stderr, /invalid_request/);
@@ -213,7 +219,7 @@ test('CLI rejects a non-numeric bound instead of silently returning nothing', as
 
 test('CLI redacts credentials from reported failures', async () => {
   await assert.rejects(
-    execFileAsync(process.execPath, [cli.pathname, '--url', 'http://alice:sup3rsecret@127.0.0.1:1/x?token=abc', '--json']),
+    execFileAsync(process.execPath, [cli, '--url', 'http://alice:sup3rsecret@127.0.0.1:1/x?token=abc', '--json']),
     (error) => {
       assert.equal(error.code, 1);
       assert.doesNotMatch(error.stdout + error.stderr, /sup3rsecret|token=abc|alice/);
@@ -335,10 +341,10 @@ test('citations mask sensitive query values but keep the rest of the identity', 
   const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
   const crawl = await listen((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ results: [{ url: `http://alice:sup3rsecret@127.0.0.1:${new URL(target.url).port}/page?page=2&token=sup3rsecret`, markdown: '# Answer' }] }));
+    res.end(JSON.stringify({ results: [{ url: `http://alice:sup3rsecret@127.0.0.1:${new URL(target.url).port}/page?page=2&token=sup3rsecret&key=sup3rsecret&api-key=sup3rsecret`, markdown: '# Answer' }] }));
   });
   try {
-    const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    const { record } = await fetchResearch(`${target.url}/page?page=2&token=sup3rsecret&key=sup3rsecret&api-key=sup3rsecret`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
     assert.match(record.citation.url, /page=2/);
     for (const field of [record.url, record.title, record.citation.url, record.citation.title]) {
       assert.doesNotMatch(field, /sup3rsecret|alice@/);
@@ -409,6 +415,271 @@ test('reports provider exhaustion without leaking credentials', async () => {
       assert.doesNotMatch(error.message + JSON.stringify(error.attempts), /secret-token/);
       return true;
     });
+  } finally {
+    await close(target.server);
+  }
+});
+
+test('Crawl4AI object markdown becomes text, never [object Object]', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ success: true, results: [{ url: `${target.url}/page`, success: true, markdown: { raw_markdown: '# Object answer', fit_markdown: null } }] }));
+  });
+  try {
+    const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(record.text, '# Object answer');
+    assert.doesNotMatch(record.text, /\[object Object\]/);
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('Crawl4AI skips malformed entries and falls back to markdown object fields', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ success: true, results: [{ url: 'about:blank' }, { url: `${target.url}/page`, success: true, markdown: { fit_markdown: '# Fit answer', raw_markdown: '' } }] }));
+  });
+  try {
+    const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(record.text, '# Fit answer');
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('Crawl4AI failures and mismatched sources are not evidence', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const responses = [
+    [{ code: 'PROVIDER_FAILED' }, { success: false, results: [] }],
+    [{ code: 'URL_MISMATCH' }, { success: true, results: [{ url: 'http://other.invalid/x', success: true, markdown: '# Other' }] }],
+    [{ code: 'EMPTY_CONTENT' }, { success: true, results: [] }],
+    [{ code: 'PROVIDER_FAILED' }, { success: true, results: [{ url: `${target.url}/page`, success: false, markdown: '# Failed' }] }],
+  ];
+  try {
+    for (const [expected, payload] of responses) {
+      const crawl = await listen((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)); });
+      try {
+        await assert.rejects(fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+          assert.equal(error.attempts.find((attempt) => attempt.provider === 'crawl4ai').code, expected.code);
+          return true;
+        });
+      } finally {
+        await close(crawl.server);
+      }
+    }
+  } finally {
+    await close(target.server);
+  }
+});
+
+test('HTTP responses are classified instead of trusted', async () => {
+  const pages = {
+    '/login': { type: 'text/html', body: '<html><body><form action="/session"><input type="password" name="password"><button>Sign in</button></form></body></html>' },
+    '/shell': { type: 'text/html', body: '<html><body><div id="root"></div><script src="/app.js"></script></body></html>' },
+    '/challenge': { type: 'text/html', body: '<html><body><p>Just a moment...</p></body></html>' },
+    '/binary': { type: 'application/pdf', body: '%PDF-1.4 binary payload' },
+    '/short': { type: 'text/html', body: '<html><body><p>ok</p></body></html>' },
+    '/api': { type: 'application/json', body: '{"title":"API","text":"structured answer"}' },
+    '/error': { type: 'application/json', body: '{"error":"unauthorized","message":"token expired"}' },
+    '/empty-json': { type: 'application/json', body: '{}' },
+    '/vendor': { type: 'application/vnd.api+json', body: '{"data":{"id":"1"}}' },
+    '/png': { type: 'text/html', body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
+    '/login-long': { type: 'text/html', body: `<html><body><form action="/session"><input type="password"><button>Sign in</button></form><p>${'Terms and help copy. '.repeat(40)}</p></body></html>` },
+    '/shell-loading': { type: 'text/html', body: '<html><body><div id="root">Loading...</div><script src="/app.js"></script></body></html>' },
+    '/shell-inline': { type: 'text/html', body: '<html><body><div>Loading...</div><script>boot()</script></body></html>' },
+    '/article': { type: 'text/html', body: `<html><head><title>The challenge of scaling</title></head><body><p>${'A long article about bot defense and captcha widgets; just a moment of patience. '.repeat(30)}</p></body></html>` },
+    '/json-empty-errors': { type: 'application/json', body: '{"errors":[],"data":{"rows":[1]}}' },
+    '/docs-demo': { type: 'text/html', body: `<html><body><input type="password"><p>${'Documentation prose. '.repeat(80)}</p></body></html>` },
+    '/shell-header': { type: 'text/html', body: '<html><body><header>MyApp</header><div>Loading...</div><script src="/app.js"></script></body></html>' },
+    '/xls': { type: 'application/vnd.ms-excel', body: 'binary spreadsheet payload' },
+    '/docx': { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'PK\x03\x04binary document payload' },
+    '/docx-plain': { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'plain document payload without magic bytes' },
+    '/xlsx-plain': { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: 'plain spreadsheet payload without magic bytes' },
+    '/title-challenge-long': { type: 'text/html', body: `<html><head><title>Just a moment in history</title></head><body><p>${'A long essay paragraph. '.repeat(40)}</p></body></html>` },
+    '/title-challenge-short': { type: 'text/html', body: '<html><head><title>Just a moment...</title></head><body><p>Please wait while we check your browser.</p></body></html>' },
+    '/error-array': { type: 'application/json', body: '[{"error":"not found","status":404}]' },
+    '/login-noform': { type: 'text/html', body: `<html><body><h1>Sign in</h1><input type="password">${'Legal copy. '.repeat(200)}</body></html>` },
+  };
+  let crawlRequests = 0;
+  const fixture = await listen((req, res) => {
+    const page = pages[req.url] || pages['/short'];
+    res.writeHead(200, { 'content-type': page.type });
+    res.end(page.body);
+  });
+  const crawl = await listen(async (req, res) => {
+    crawlRequests += 1;
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const requested = JSON.parse(body).urls[0];
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ results: [{ url: requested, markdown: '# Rendered shell' }] }));
+  });
+  try {
+    await assert.rejects(fetchResearch(`${fixture.url}/login`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    assert.equal(crawlRequests, 0);
+    const shell = await fetchResearch(`${fixture.url}/shell`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(shell.record.provider, 'crawl4ai');
+    assert.equal(shell.attempts[0].code, 'JS_SHELL');
+    assert.match(shell.record.text, /Rendered shell/);
+    const crawlHitsBeforeChallenge = crawlRequests;
+    await assert.rejects(fetchResearch(`${fixture.url}/challenge`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'CHALLENGE_PAGE');
+      return true;
+    });
+    assert.equal(crawlRequests, crawlHitsBeforeChallenge);
+    await assert.rejects(fetchResearch(`${fixture.url}/login-long`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    const loadingShell = await fetchResearch(`${fixture.url}/shell-loading`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(loadingShell.attempts[0].code, 'JS_SHELL');
+    assert.equal(loadingShell.record.provider, 'crawl4ai');
+    await assert.rejects(fetchResearch(`${fixture.url}/binary`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+    const article = await fetchResearch(`${fixture.url}/article`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(article.record.provider, 'http');
+    const titleLong = await fetchResearch(`${fixture.url}/title-challenge-long`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(titleLong.record.provider, 'http');
+    assert.match(titleLong.record.title, /Just a moment in history/);
+    const crawlHitsBeforeTitle = crawlRequests;
+    await assert.rejects(fetchResearch(`${fixture.url}/title-challenge-short`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'CHALLENGE_PAGE');
+      return true;
+    });
+    assert.equal(crawlRequests, crawlHitsBeforeTitle);
+    const emptyErrors = await fetchResearch(`${fixture.url}/json-empty-errors`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(emptyErrors.record.provider, 'http');
+    const docsDemo = await fetchResearch(`${fixture.url}/docs-demo`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(docsDemo.record.provider, 'http');
+    await assert.rejects(fetchResearch(`${fixture.url}/shell-header`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'JS_SHELL');
+      return true;
+    });
+    const inlineShell = await assert.rejects(fetchResearch(`${fixture.url}/shell-inline`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'JS_SHELL');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/login-noform`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    for (const path of ['/xls', '/docx', '/docx-plain', '/xlsx-plain']) {
+      await assert.rejects(fetchResearch(`${fixture.url}${path}`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+        assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT', path);
+        return true;
+      });
+    }
+    await assert.rejects(fetchResearch(`${fixture.url}/error-array`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'PROVIDER_FAILED');
+      return true;
+    });
+    const short = await fetchResearch(`${fixture.url}/short`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(short.record.text, 'ok');
+    const api = await fetchResearch(`${fixture.url}/api`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(api.record.text, 'structured answer');
+    const vendor = await fetchResearch(`${fixture.url}/vendor`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.match(vendor.record.text, /"data"/);
+    await assert.rejects(fetchResearch(`${fixture.url}/error`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'PROVIDER_FAILED');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/empty-json`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'EMPTY_CONTENT');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/png`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+  } finally {
+    await close(fixture.server);
+    await close(crawl.server);
+  }
+});
+
+test('a successful fallback keeps the earlier failed attempts', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ results: [{ url: `${target.url}/page`, markdown: '# Fallback answer' }] }));
+  });
+  try {
+    const result = await collect([`${target.url}/page`], { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(result.records[0].provider, 'crawl4ai');
+    assert.deepEqual(result.records[0].attempts.map((attempt) => [attempt.provider, attempt.code]), [['http', 'HTTP_ERROR']]);
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('duplicate aliases resolve to the merged record and bounding reports omissions', () => {
+  const merged = deduplicate([
+    { url: 'https://example.test/a', title: 'A', text: 'same', provider: 'http', attempts: [] },
+    { url: 'https://example.test/b', title: 'B', text: 'same', provider: 'crawl4ai', attempts: [{ provider: 'crawl4ai', code: 'EMPTY_CONTENT' }] },
+    { url: 'https://example.test/b', title: 'B', text: 'other', provider: 'playwright', attempts: [] },
+  ]);
+  assert.equal(merged.length, 2);
+  assert.deepEqual(merged[0].providers, ['http', 'crawl4ai']);
+  assert.deepEqual(merged[0].duplicateUrls, ['https://example.test/b']);
+  assert.equal(merged[0].attempts.length, 1);
+  assert.equal(merged[1].provider, 'playwright');
+  const bounded = boundContext([{ url: 'https://example.test/1', text: 'one' }, { url: 'https://example.test/2', text: 'two' }], { maxResults: 1, maxChars: 100 });
+  assert.equal(bounded.records.length, 1);
+  assert.equal(bounded.omitted, 1);
+  assert.equal(bounded.truncated, false);
+});
+
+test('bounding reports clipping and omission consistently', () => {
+  const two = [{ url: 'https://example.test/1', text: 'abcde' }, { url: 'https://example.test/2', text: 'x' }];
+  assert.deepEqual(boundContext(two, { maxResults: 5, maxChars: 5 }), { records: [two[0]], truncated: false, omitted: 1 });
+  const clipped = boundContext(two, { maxResults: 5, maxChars: 4 });
+  assert.equal(clipped.truncated, true);
+  assert.equal(clipped.records[0].text, 'abc…');
+});
+
+test('source freshness uses provider dates and retrieval stays separate', async () => {
+  const fixture = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html', 'last-modified': 'Wed, 01 Jan 2025 00:00:00 GMT' });
+    res.end('<html><body><p>dated page</p></body></html>');
+  });
+  try {
+    const { record } = await fetchResearch(`${fixture.url}/dated`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(record.freshness.status, 'stale');
+    assert.equal(record.retrieval.ageDays, 0);
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('Playwright payloads are validated like any other provider', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const responses = [
+    [{ code: 'URL_MISMATCH' }, { url: 'http://other.invalid/x', text: '# Other' }],
+    [{ code: 'EMPTY_CONTENT' }, { url: '', text: '' }],
+    [{ code: 'PROVIDER_FAILED' }, { error: 'boom', text: '# Looks like text' }],
+  ];
+  try {
+    for (const [expected, payload] of responses) {
+      const browser = await listen((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)); });
+      try {
+        await assert.rejects(fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: '', playwrightUrl: `${browser.url}/scrape`, enablePlaywright: true }), (error) => {
+          assert.equal(error.attempts.find((attempt) => attempt.provider === 'playwright').code, expected.code);
+          return true;
+        });
+      } finally {
+        await close(browser.server);
+      }
+    }
   } finally {
     await close(target.server);
   }
