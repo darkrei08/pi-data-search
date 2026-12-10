@@ -338,7 +338,7 @@ test('citations mask sensitive query values but keep the rest of the identity', 
     res.end(JSON.stringify({ results: [{ url: `http://alice:sup3rsecret@127.0.0.1:${new URL(target.url).port}/page?page=2&token=sup3rsecret`, markdown: '# Answer' }] }));
   });
   try {
-    const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    const { record } = await fetchResearch(`${target.url}/page?page=2&token=sup3rsecret`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
     assert.match(record.citation.url, /page=2/);
     for (const field of [record.url, record.title, record.citation.url, record.citation.title]) {
       assert.doesNotMatch(field, /sup3rsecret|alice@/);
@@ -411,5 +411,94 @@ test('reports provider exhaustion without leaking credentials', async () => {
     });
   } finally {
     await close(target.server);
+  }
+});
+
+test('Crawl4AI object markdown becomes text, never [object Object]', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ success: true, results: [{ url: `${target.url}/page`, success: true, markdown: { raw_markdown: '# Object answer', fit_markdown: null } }] }));
+  });
+  try {
+    const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(record.text, '# Object answer');
+    assert.doesNotMatch(record.text, /\[object Object\]/);
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('Crawl4AI failures and mismatched sources are not evidence', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const responses = [
+    [{ code: 'PROVIDER_FAILED' }, { success: false, results: [] }],
+    [{ code: 'URL_MISMATCH' }, { success: true, results: [{ url: 'http://other.invalid/x', success: true, markdown: '# Other' }] }],
+    [{ code: 'EMPTY_CONTENT' }, { success: true, results: [] }],
+    [{ code: 'PROVIDER_FAILED' }, { success: true, results: [{ url: `${target.url}/page`, success: false, markdown: '# Failed' }] }],
+  ];
+  try {
+    for (const [expected, payload] of responses) {
+      const crawl = await listen((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)); });
+      try {
+        await assert.rejects(fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+          assert.equal(error.attempts.find((attempt) => attempt.provider === 'crawl4ai').code, expected.code);
+          return true;
+        });
+      } finally {
+        await close(crawl.server);
+      }
+    }
+  } finally {
+    await close(target.server);
+  }
+});
+
+test('HTTP responses are classified instead of trusted', async () => {
+  const pages = {
+    '/login': { type: 'text/html', body: '<html><body><form action="/session"><input type="password" name="password"><button>Sign in</button></form></body></html>' },
+    '/shell': { type: 'text/html', body: '<html><body><div id="root"></div><script src="/app.js"></script></body></html>' },
+    '/challenge': { type: 'text/html', body: '<html><body><p>Just a moment...</p></body></html>' },
+    '/binary': { type: 'application/pdf', body: '%PDF-1.4 binary payload' },
+    '/short': { type: 'text/html', body: '<html><body><p>ok</p></body></html>' },
+    '/api': { type: 'application/json', body: '{"title":"API","text":"structured answer"}' },
+  };
+  let crawlRequests = 0;
+  const fixture = await listen((req, res) => {
+    const page = pages[req.url] || pages['/short'];
+    res.writeHead(200, { 'content-type': page.type });
+    res.end(page.body);
+  });
+  const crawl = await listen((req, res) => {
+    crawlRequests += 1;
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ results: [{ url: `${fixture.url}/shell`, markdown: '# Rendered shell' }] }));
+  });
+  try {
+    await assert.rejects(fetchResearch(`${fixture.url}/login`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    assert.equal(crawlRequests, 0);
+    const shell = await fetchResearch(`${fixture.url}/shell`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(shell.record.provider, 'crawl4ai');
+    assert.equal(shell.attempts[0].code, 'JS_SHELL');
+    assert.match(shell.record.text, /Rendered shell/);
+    await assert.rejects(fetchResearch(`${fixture.url}/challenge`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'CHALLENGE_PAGE');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/binary`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+    const short = await fetchResearch(`${fixture.url}/short`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(short.record.text, 'ok');
+    const api = await fetchResearch(`${fixture.url}/api`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(api.record.text, 'structured answer');
+  } finally {
+    await close(fixture.server);
+    await close(crawl.server);
   }
 });

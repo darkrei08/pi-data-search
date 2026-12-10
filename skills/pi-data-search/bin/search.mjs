@@ -253,6 +253,35 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
   return { records: result, truncated, omitted: Math.max(0, records.length - result.length) };
 }
 
+const BINARY_MAGIC = /^(%PDF-|PK\x03\x04|\x89PNG|GIF8|\xff\xd8\xff|\x1f\x8b)/;
+const BINARY_CONTENT_TYPE = /^(application\/(pdf|octet-stream|zip|x-|vnd\.|gzip)|image\/|audio\/|video\/)/i;
+const CHALLENGE_PATTERN = /just a moment|checking your browser|cf-challenge|attention required|verify you are human|enable javascript and cookies/i;
+
+function looksBinary(contentType, body) {
+  return BINARY_CONTENT_TYPE.test(contentType) || BINARY_MAGIC.test(body.slice(0, 8));
+}
+
+// Structural signals only: a short page is not rejected for being short.
+function classifyHtml({ html, text }) {
+  if (!text) {
+    if (/<script[^>]+src=/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html)) return 'js-shell';
+    return 'empty';
+  }
+  if (text.length < 600 && CHALLENGE_PATTERN.test(text)) return 'challenge';
+  const hasPasswordField = /<input[^>]+type=["']?password/i.test(html);
+  if (hasPasswordField && /<form/i.test(html) && text.length < 400) return 'login-wall';
+  return 'content';
+}
+
+function payloadText(payload) {
+  if (typeof payload === 'string') return payload;
+  if (!payload || typeof payload !== 'object') return '';
+  for (const key of ['text', 'content', 'markdown', 'body']) {
+    if (typeof payload[key] === 'string' && payload[key].trim()) return payload[key];
+  }
+  return JSON.stringify(payload);
+}
+
 function decodeEntities(value) {
   return value.replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&#39;/g, "'").replace(/&quot;/gi, '"');
 }
@@ -386,21 +415,54 @@ function parseJson(body, label) {
   try { return JSON.parse(body); } catch { throw errorWithCode('MALFORMED_JSON', `${label} returned malformed JSON`); }
 }
 
+function markdownText(value) {
+  if (typeof value === 'string') return value;
+  if (!value || typeof value !== 'object') return '';
+  for (const key of ['raw_markdown', 'fit_markdown', 'markdown_with_citations', 'references_markdown']) {
+    if (typeof value[key] === 'string' && value[key].trim()) return value[key];
+  }
+  return '';
+}
+
+// Crawl4AI answers with a results array; a result is evidence only when it is
+// successful and belongs to the URL that was requested.
 function crawlPayload(payload, requestedUrl) {
+  if (payload && !Array.isArray(payload) && payload.success === false) throw errorWithCode('PROVIDER_FAILED', 'crawl4ai reported an unsuccessful crawl');
   const candidates = Array.isArray(payload) ? payload : Array.isArray(payload?.results) ? payload.results : [payload];
-  const item = candidates.find((entry) => entry && (!entry.url || canonicalizeUrl(entry.url) === canonicalizeUrl(requestedUrl))) || candidates[0] || {};
-  const text = item.markdown || item.content || item.text || item.html || '';
-  return { url: item.url || requestedUrl, title: item.title || '', text: item.html ? htmlText(item.html) : text };
+  if (!candidates.length || candidates.every((entry) => !entry)) throw errorWithCode('EMPTY_CONTENT', 'crawl4ai returned no results');
+  const wanted = canonicalizeUrl(requestedUrl);
+  const matched = candidates.find((entry) => entry && typeof entry.url === 'string' && canonicalizeUrl(entry.url) === wanted);
+  const item = matched || (candidates.length === 1 && !candidates[0]?.url ? candidates[0] : null);
+  if (!item) throw errorWithCode('URL_MISMATCH', 'crawl4ai returned a different source URL');
+  if (item.success === false) throw errorWithCode('PROVIDER_FAILED', 'crawl4ai reported an unsuccessful result');
+  const text = markdownText(item.markdown) || markdownText(item)
+    || [item.content, item.text].find((value) => typeof value === 'string' && value.trim())
+    || (typeof item.html === 'string' ? htmlText(item.html) : '');
+  if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'crawl4ai returned no text');
+  return { url: matched ? item.url : requestedUrl, title: item.title || item.metadata?.title || '', text };
 }
 
 async function fetchHttp(url, options) {
   const { response, body } = await request(url, { headers: { accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8' } }, options);
-  const contentType = response.headers.get('content-type') || '';
+  const contentType = (response.headers.get('content-type') || '').toLowerCase();
+  const finalUrl = response.url || url;
+  if (!body.trim()) throw errorWithCode('EMPTY_CONTENT', 'http returned an empty body');
+  if (looksBinary(contentType, body)) throw errorWithCode('UNSUPPORTED_FORMAT', 'http returned a binary document');
   if (contentType.includes('json')) {
     const payload = parseJson(body, 'http');
-    return providerRecord({ url, provider: 'http', title: payload.title || '', text: payload.text || payload.content || JSON.stringify(payload), retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
+    const text = payloadText(payload);
+    if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'http JSON response carried no text');
+    return providerRecord({ url: finalUrl, provider: 'http', title: payload?.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
   }
-  return providerRecord({ url: response.url || url, provider: 'http', title: htmlTitle(body), text: htmlText(body), retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
+  const title = htmlTitle(body);
+  const text = htmlText(body);
+  const kind = classifyHtml({ html: body, text });
+  // An authentication page is an access decision, not an outage: escalate no further.
+  if (kind === 'login-wall') throw errorWithCode('GATED_DESTINATION', 'destination returned an authentication page');
+  if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'destination returned a challenge page');
+  if (kind === 'js-shell') throw errorWithCode('JS_SHELL', 'destination returned an empty JavaScript shell');
+  if (kind === 'empty') throw errorWithCode('EMPTY_CONTENT', 'http returned no readable text');
+  return providerRecord({ url: finalUrl, provider: 'http', title, text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
 }
 
 async function fetchCrawl4ai(url, options) {
@@ -475,6 +537,11 @@ function safeFailureDescription(error) {
     case 'PROVIDER_NOT_CONFIGURED': return 'provider is not configured';
     case 'PROVIDER_DISABLED': return 'provider is disabled';
     case 'EMPTY_CONTENT': return 'provider returned no text';
+    case 'UNSUPPORTED_FORMAT': return 'provider returned an unsupported format';
+    case 'URL_MISMATCH': return 'provider returned a different source URL';
+    case 'JS_SHELL': return 'provider returned an empty JavaScript shell';
+    case 'CHALLENGE_PAGE': return 'provider returned a challenge page';
+    case 'PROVIDER_FAILED': return 'provider reported a failure';
     default: return code ? `request failed: ${code}` : 'request failed';
   }
 }

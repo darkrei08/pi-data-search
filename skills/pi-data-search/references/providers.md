@@ -25,6 +25,12 @@ If a selected provider is absent, disabled, unauthorized, or returns an error, r
 
 Residual boundary: when Crawl4AI, Playwright or another provider fetches the target itself, that provider resolves the hostname independently. The helper's pinned lookup protects only the connections the helper makes, not a provider-managed browser or crawler.
 
+## Response validation
+
+- HTTP: a 2xx body is classified before it becomes evidence. Empty bodies, binary documents (content type or magic bytes), JavaScript shells and challenge pages are not evidence; a login wall is a gated destination and stops the chain. A short page with readable text is accepted: length alone never rejects content.
+- Crawl4AI: `results[]` entries must be successful and belong to the requested URL; `markdown` may be a string or the `/crawl` object (`raw_markdown`, `fit_markdown`, ...), which is normalized to text instead of `[object Object]`. Empty or mismatched results are rejected.
+- The standalone helper does not call Crawl4AI `/md` and has no DonSeTch adapter; the stack owns those contracts and the shared routing contract is T06.
+
 ## Evidence sources
 
 - Canonical service owner: https://github.com/darkrei08/data-research-stack
