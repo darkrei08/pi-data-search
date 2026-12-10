@@ -485,7 +485,10 @@ test('HTTP responses are classified instead of trusted', async () => {
     '/login-long': { type: 'text/html', body: `<html><body><form action="/session"><input type="password"><button>Sign in</button></form><p>${'Terms and help copy. '.repeat(40)}</p></body></html>` },
     '/shell-loading': { type: 'text/html', body: '<html><body><div id="root">Loading...</div><script src="/app.js"></script></body></html>' },
     '/shell-inline': { type: 'text/html', body: '<html><body><div>Loading...</div><script>boot()</script></body></html>' },
-    '/article': { type: 'text/html', body: `<html><head><title>The challenge of scaling</title></head><body><p>${'A long article about bot defense and captcha widgets. '.repeat(30)}</p></body></html>` },
+    '/article': { type: 'text/html', body: `<html><head><title>The challenge of scaling</title></head><body><p>${'A long article about bot defense and captcha widgets; just a moment of patience. '.repeat(30)}</p></body></html>` },
+    '/json-empty-errors': { type: 'application/json', body: '{"errors":[],"data":{"rows":[1]}}' },
+    '/docs-demo': { type: 'text/html', body: `<html><body><input type="password"><p>${'Documentation prose. '.repeat(80)}</p></body></html>` },
+    '/shell-header': { type: 'text/html', body: '<html><body><header>MyApp</header><div>Loading...</div><script src="/app.js"></script></body></html>' },
     '/xls': { type: 'application/vnd.ms-excel', body: 'binary spreadsheet payload' },
     '/error-array': { type: 'application/json', body: '[{"error":"not found","status":404}]' },
     '/login-noform': { type: 'text/html', body: `<html><body><h1>Sign in</h1><input type="password">${'Legal copy. '.repeat(200)}</body></html>` },
@@ -533,6 +536,14 @@ test('HTTP responses are classified instead of trusted', async () => {
     });
     const article = await fetchResearch(`${fixture.url}/article`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
     assert.equal(article.record.provider, 'http');
+    const emptyErrors = await fetchResearch(`${fixture.url}/json-empty-errors`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(emptyErrors.record.provider, 'http');
+    const docsDemo = await fetchResearch(`${fixture.url}/docs-demo`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(docsDemo.record.provider, 'http');
+    await assert.rejects(fetchResearch(`${fixture.url}/shell-header`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'JS_SHELL');
+      return true;
+    });
     const inlineShell = await assert.rejects(fetchResearch(`${fixture.url}/shell-inline`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
       assert.equal(error.attempts[0].code, 'JS_SHELL');
       return true;

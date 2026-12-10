@@ -261,7 +261,7 @@ const CHALLENGE_WEAK = /captcha/i;
 const LOGIN_PATTERN = /sign in|log in|login|password|authentication required|continue|username|forgot/i;
 
 function looksBinary(contentType, bytes) {
-  if (/json/i.test(contentType)) return false;
+  if (/(json|xml)/i.test(contentType)) return false;
   if (BINARY_CONTENT_TYPE.test(contentType)) return true;
   const b = bytes;
   return (b.length >= 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) // %PDF
@@ -277,10 +277,12 @@ function looksBinary(contentType, bytes) {
 function classifyHtml({ html, text, title }) {
   const hasPasswordField = /<input[^>]+type=["']?password/i.test(html);
   const looksLikeShell = /<script/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html);
-  if (hasPasswordField && (text.length < 1500 || LOGIN_PATTERN.test(text))) return 'login-wall';
-  if (CHALLENGE_STRONG.test(title) || CHALLENGE_STRONG.test(text)) return 'challenge';
+  if (hasPasswordField && (LOGIN_PATTERN.test(text) || (/<form/i.test(html) && text.length < 400))) return 'login-wall';
+  // A gate title is decisive; the same words in long prose are not.
+  if (/attention required|just a moment|checking your browser|cf-challenge/i.test(title)) return 'challenge';
+  if (text.length < 600 && CHALLENGE_STRONG.test(text)) return 'challenge';
   if (CHALLENGE_WEAK.test(text) && text.length < 600 && looksLikeShell) return 'challenge';
-  if (/^(loading|please wait)\b/i.test(text) && text.length < 40 && looksLikeShell) return 'js-shell';
+  if (/\b(loading|please wait)\b/i.test(text) && text.length < 60 && looksLikeShell) return 'js-shell';
   if (!text) {
     if (/<script[^>]+src=/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html)) return 'js-shell';
     return 'empty';
@@ -288,10 +290,17 @@ function classifyHtml({ html, text, title }) {
   return 'content';
 }
 
+function hasValue(value) {
+  if (Array.isArray(value)) return value.length > 0;
+  if (value && typeof value === 'object') return Object.keys(value).length > 0;
+  return Boolean(value);
+}
+
 function jsonError(payload) {
-  if (Array.isArray(payload)) return payload.length > 0 && payload.every((entry) => entry && typeof entry === 'object' && (entry.error || entry.errors || entry.status === 'error'));
+  if (Array.isArray(payload)) return payload.length > 0 && payload.every((entry) => entry && typeof entry === 'object' && (hasValue(entry.error) || hasValue(entry.errors) || entry.status === 'error'));
   if (!payload || typeof payload !== 'object') return false;
-  return Boolean(payload.error || payload.errors || payload.success === false || payload.ok === false || payload.status === 'error');
+  return hasValue(payload.error) || hasValue(payload.errors) || payload.success === false || payload.ok === false
+    || payload.status === 'error' || (typeof payload.status === 'number' && payload.status >= 400);
 }
 
 function payloadText(payload) {
