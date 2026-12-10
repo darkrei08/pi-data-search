@@ -17,7 +17,8 @@ const SENSITIVE_PARAMS = new Set(['access_token', 'token', 'api_key', 'apikey', 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 // A gated destination is an access decision, not a provider outage: escalate no further.
 const GATED_STATUSES = new Set([401, 403, 407, 429]);
-const STOP_CODES = new Set(['GATED_DESTINATION', 'UNSAFE_DESTINATION']);
+const STOP_CODES = new Set(['GATED_DESTINATION', 'UNSAFE_DESTINATION', 'CHALLENGE_PAGE']);
+const STOP_ERROR_NAMES = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page' };
 
 function errorWithCode(code, message) {
   const error = new Error(message);
@@ -253,29 +254,39 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
   return { records: result, truncated, omitted: Math.max(0, records.length - result.length) };
 }
 
-const BINARY_MAGIC = /^(%PDF-|PK\x03\x04|\x89PNG|GIF8|\xff\xd8\xff|\x1f\x8b)/;
-const BINARY_CONTENT_TYPE = /^(application\/(pdf|octet-stream|zip|x-|vnd\.|gzip)|image\/|audio\/|video\/)/i;
-const CHALLENGE_PATTERN = /just a moment|checking your browser|cf-challenge|attention required|verify you are human|enable javascript and cookies/i;
+const BINARY_CONTENT_TYPE = /^(application\/(pdf|octet-stream|zip|gzip)|image\/|audio\/|video\/)/i;
+const CHALLENGE_PATTERN = /just a moment|checking your browser|cf-challenge|verify you are human|enable javascript and cookies|captcha/i;
+const LOGIN_PATTERN = /sign in|log in|login|password|authentication required/i;
 
-function looksBinary(contentType, body) {
-  return BINARY_CONTENT_TYPE.test(contentType) || BINARY_MAGIC.test(body.slice(0, 8));
+function looksBinary(contentType, bytes) {
+  if (/json/i.test(contentType)) return false;
+  if (BINARY_CONTENT_TYPE.test(contentType)) return true;
+  const b = bytes;
+  return (b.length >= 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) // %PDF
+    || (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04) // ZIP
+    || (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) // PNG
+    || (b.length >= 4 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) // GIF
+    || (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) // JPEG
+    || (b.length >= 2 && b[0] === 0x1f && b[1] === 0x8b); // gzip
 }
 
 // Structural signals only: a short page is not rejected for being short.
-function classifyHtml({ html, text }) {
+function classifyHtml({ html, text, title }) {
+  if (/attention required|just a moment|challenge/i.test(title) || CHALLENGE_PATTERN.test(text)) return 'challenge';
+  const hasPasswordField = /<input[^>]+type=["']?password/i.test(html);
+  if (hasPasswordField && (/<form/i.test(html) || text.length < 400) && (text.length < 400 || LOGIN_PATTERN.test(text))) return 'login-wall';
+  if (/^(loading|please wait)\b/i.test(text) && text.length < 40 && (/<script[^>]+src=/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html))) return 'js-shell';
   if (!text) {
     if (/<script[^>]+src=/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html)) return 'js-shell';
     return 'empty';
   }
-  if (text.length < 600 && CHALLENGE_PATTERN.test(text)) return 'challenge';
-  const hasPasswordField = /<input[^>]+type=["']?password/i.test(html);
-  if (hasPasswordField && /<form/i.test(html) && text.length < 400) return 'login-wall';
   return 'content';
 }
 
 function payloadText(payload) {
   if (typeof payload === 'string') return payload;
   if (!payload || typeof payload !== 'object') return '';
+  if (Array.isArray(payload) ? payload.length === 0 : Object.keys(payload).length === 0) return '';
   for (const key of ['text', 'content', 'markdown', 'body']) {
     if (typeof payload[key] === 'string' && payload[key].trim()) return payload[key];
   }
@@ -324,7 +335,7 @@ function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
       // Only a successful body is needed; a gated or redirect body must never delay or mask the status.
       if (status < 200 || status >= 300) {
         res.on('error', () => {});
-        finish(resolve, { status, headers, body: '', url: url.toString() });
+        finish(resolve, { status, headers, body: '', raw: Buffer.alloc(0), url: url.toString() });
         res.destroy();
         return;
       }
@@ -335,12 +346,10 @@ function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
         if (size > maxBytes) { res.destroy(); finish(reject, errorWithCode('RESPONSE_TOO_LARGE', `response exceeds ${maxBytes} bytes`)); return; }
         chunks.push(chunk);
       });
-      res.on('end', () => finish(resolve, {
-        status,
-        headers,
-        body: Buffer.concat(chunks).toString('utf8'),
-        url: url.toString(),
-      }));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks);
+        finish(resolve, { status, headers, body: raw.toString('utf8'), raw, url: url.toString() });
+      });
       res.on('error', (error) => finish(reject, transportError(error)));
     });
     req.on('error', (error) => finish(reject, transportError(error)));
@@ -431,7 +440,10 @@ function crawlPayload(payload, requestedUrl) {
   const candidates = Array.isArray(payload) ? payload : Array.isArray(payload?.results) ? payload.results : [payload];
   if (!candidates.length || candidates.every((entry) => !entry)) throw errorWithCode('EMPTY_CONTENT', 'crawl4ai returned no results');
   const wanted = canonicalizeUrl(requestedUrl);
-  const matched = candidates.find((entry) => entry && typeof entry.url === 'string' && canonicalizeUrl(entry.url) === wanted);
+  const matched = candidates.find((entry) => {
+    if (!entry || typeof entry.url !== 'string') return false;
+    try { return canonicalizeUrl(entry.url) === wanted; } catch { return false; }
+  });
   const item = matched || (candidates.length === 1 && !candidates[0]?.url ? candidates[0] : null);
   if (!item) throw errorWithCode('URL_MISMATCH', 'crawl4ai returned a different source URL');
   if (item.success === false) throw errorWithCode('PROVIDER_FAILED', 'crawl4ai reported an unsuccessful result');
@@ -447,16 +459,18 @@ async function fetchHttp(url, options) {
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   const finalUrl = response.url || url;
   if (!body.trim()) throw errorWithCode('EMPTY_CONTENT', 'http returned an empty body');
-  if (looksBinary(contentType, body)) throw errorWithCode('UNSUPPORTED_FORMAT', 'http returned a binary document');
   if (contentType.includes('json')) {
     const payload = parseJson(body, 'http');
+    const failed = Array.isArray(payload) ? false : payload && typeof payload === 'object' && (payload.error || payload.success === false || payload.ok === false);
+    if (failed) throw errorWithCode('PROVIDER_FAILED', 'http JSON response is an application-level error');
     const text = payloadText(payload);
     if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'http JSON response carried no text');
     return providerRecord({ url: finalUrl, provider: 'http', title: payload?.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
   }
+  if (looksBinary(contentType, response.raw || Buffer.alloc(0))) throw errorWithCode('UNSUPPORTED_FORMAT', 'http returned a binary document');
   const title = htmlTitle(body);
   const text = htmlText(body);
-  const kind = classifyHtml({ html: body, text });
+  const kind = classifyHtml({ html: body, text, title });
   // An authentication page is an access decision, not an outage: escalate no further.
   if (kind === 'login-wall') throw errorWithCode('GATED_DESTINATION', 'destination returned an authentication page');
   if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'destination returned a challenge page');
@@ -514,7 +528,7 @@ export async function fetchResearch(url, overrides = {}) {
       if (STOP_CODES.has(error.code)) { stopped = error; break; }
     }
   }
-  const error = new Error(stopped ? `${stopped.code === 'GATED_DESTINATION' ? 'gated_destination' : 'unsafe_destination'}: ${safeOrigin(url)}` : `provider_unavailable: ${safeOrigin(url)}`);
+  const error = new Error(stopped ? `${STOP_ERROR_NAMES[stopped.code] || 'unsafe_destination'}: ${safeOrigin(url)}` : `provider_unavailable: ${safeOrigin(url)}`);
   error.code = stopped?.code || 'PROVIDER_UNAVAILABLE';
   error.attempts = attempts;
   throw error;
@@ -593,13 +607,13 @@ if (process.argv[1] && import.meta.url.toLowerCase() === pathToFileURL(process.a
     if (options.json) console.log(JSON.stringify(result, null, 2));
     else for (const record of result.records) console.log(`[${record.provider}] ${record.title}\n${record.citation.url}\n${record.text}\n`);
     if (!result.records.length && result.failures.length) {
-      const error = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination' }[result.failures[0].code] || 'provider_unavailable';
+      const error = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page' }[result.failures[0].code] || 'provider_unavailable';
       if (!options.json) console.error(JSON.stringify({ error, failures: result.failures }, null, 2));
       else console.error(JSON.stringify({ error, failures: result.failures }));
       process.exitCode = 1;
     }
   } catch (error) {
-    const named = { PROVIDER_UNAVAILABLE: 'provider_unavailable', GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', INVALID_DESTINATION: 'invalid_request' };
+    const named = { PROVIDER_UNAVAILABLE: 'provider_unavailable', GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page', INVALID_DESTINATION: 'invalid_request' };
     const output = { error: named[error.code] || 'invalid_request', message: error.message };
     if (error.attempts) output.attempts = error.attempts;
     console.error(JSON.stringify(output));

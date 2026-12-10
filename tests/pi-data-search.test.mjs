@@ -430,6 +430,21 @@ test('Crawl4AI object markdown becomes text, never [object Object]', async () =>
   }
 });
 
+test('Crawl4AI skips malformed entries and falls back to markdown object fields', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ success: true, results: [{ url: 'about:blank' }, { url: `${target.url}/page`, success: true, markdown: { fit_markdown: '# Fit answer', raw_markdown: '' } }] }));
+  });
+  try {
+    const { record } = await fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(record.text, '# Fit answer');
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
 test('Crawl4AI failures and mismatched sources are not evidence', async () => {
   const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
   const responses = [
@@ -463,6 +478,12 @@ test('HTTP responses are classified instead of trusted', async () => {
     '/binary': { type: 'application/pdf', body: '%PDF-1.4 binary payload' },
     '/short': { type: 'text/html', body: '<html><body><p>ok</p></body></html>' },
     '/api': { type: 'application/json', body: '{"title":"API","text":"structured answer"}' },
+    '/error': { type: 'application/json', body: '{"error":"unauthorized","message":"token expired"}' },
+    '/empty-json': { type: 'application/json', body: '{}' },
+    '/vendor': { type: 'application/vnd.api+json', body: '{"data":{"id":"1"}}' },
+    '/png': { type: 'text/html', body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
+    '/login-long': { type: 'text/html', body: `<html><body><form action="/session"><input type="password"><button>Sign in</button></form><p>${'Terms and help copy. '.repeat(40)}</p></body></html>` },
+    '/shell-loading': { type: 'text/html', body: '<html><body><div id="root">Loading...</div><script src="/app.js"></script></body></html>' },
   };
   let crawlRequests = 0;
   const fixture = await listen((req, res) => {
@@ -470,10 +491,13 @@ test('HTTP responses are classified instead of trusted', async () => {
     res.writeHead(200, { 'content-type': page.type });
     res.end(page.body);
   });
-  const crawl = await listen((req, res) => {
+  const crawl = await listen(async (req, res) => {
     crawlRequests += 1;
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const requested = JSON.parse(body).urls[0];
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ results: [{ url: `${fixture.url}/shell`, markdown: '# Rendered shell' }] }));
+    res.end(JSON.stringify({ results: [{ url: requested, markdown: '# Rendered shell' }] }));
   });
   try {
     await assert.rejects(fetchResearch(`${fixture.url}/login`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
@@ -485,10 +509,19 @@ test('HTTP responses are classified instead of trusted', async () => {
     assert.equal(shell.record.provider, 'crawl4ai');
     assert.equal(shell.attempts[0].code, 'JS_SHELL');
     assert.match(shell.record.text, /Rendered shell/);
-    await assert.rejects(fetchResearch(`${fixture.url}/challenge`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
-      assert.equal(error.attempts[0].code, 'CHALLENGE_PAGE');
+    const crawlHitsBeforeChallenge = crawlRequests;
+    await assert.rejects(fetchResearch(`${fixture.url}/challenge`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'CHALLENGE_PAGE');
       return true;
     });
+    assert.equal(crawlRequests, crawlHitsBeforeChallenge);
+    await assert.rejects(fetchResearch(`${fixture.url}/login-long`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    const loadingShell = await fetchResearch(`${fixture.url}/shell-loading`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(loadingShell.attempts[0].code, 'JS_SHELL');
+    assert.equal(loadingShell.record.provider, 'crawl4ai');
     await assert.rejects(fetchResearch(`${fixture.url}/binary`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
       assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
       return true;
@@ -497,6 +530,20 @@ test('HTTP responses are classified instead of trusted', async () => {
     assert.equal(short.record.text, 'ok');
     const api = await fetchResearch(`${fixture.url}/api`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
     assert.equal(api.record.text, 'structured answer');
+    const vendor = await fetchResearch(`${fixture.url}/vendor`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.match(vendor.record.text, /"data"/);
+    await assert.rejects(fetchResearch(`${fixture.url}/error`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'PROVIDER_FAILED');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/empty-json`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'EMPTY_CONTENT');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/png`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
   } finally {
     await close(fixture.server);
     await close(crawl.server);
