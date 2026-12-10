@@ -144,6 +144,26 @@ test('rejects credentialed and private destinations unless explicitly allowed', 
   assert.equal(String(await assertPublicDestination('http://example.test/', { lookupImpl: lookupReturning([{ address: '93.184.216.34', family: 4 }]) })), 'http://example.test/');
 });
 
+test('validated addresses are pinned across the http request and same-origin redirects', async () => {
+  const target = await listen((req, res) => {
+    if (req.url === '/redir') { res.writeHead(302, { location: '/page' }); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><body><p>pinned prose</p></body></html>');
+  });
+  try {
+    let lookups = 0;
+    const countingLookup = async () => { lookups += 1; return [{ address: '127.0.0.1', family: 4 }]; };
+    const port = new URL(target.url).port;
+    await fetchResearch(`http://pinned.invalid:${port}/page`, { allowPrivateNetwork: true, lookupImpl: countingLookup, crawl4aiUrl: '' });
+    assert.equal(lookups, 1);
+    lookups = 0;
+    await fetchResearch(`http://pinned.invalid:${port}/redir`, { allowPrivateNetwork: true, lookupImpl: countingLookup, crawl4aiUrl: '' });
+    assert.equal(lookups, 1);
+  } finally {
+    await close(target.server);
+  }
+});
+
 test('fails closed on mixed, empty, malformed or failed DNS answers', async () => {
   await assert.rejects(assertPublicDestination('http://mixed.test/', { lookupImpl: lookupReturning([{ address: '93.184.216.34', family: 4 }, { address: '127.0.0.1', family: 4 }]) }), (error) => error.code === 'UNSAFE_DESTINATION');
   await assert.rejects(assertPublicDestination('http://v6-mixed.test/', { lookupImpl: lookupReturning([{ address: '2606:2800:220:1:248:1893:25c8:1946', family: 6 }, { address: '::ffff:127.0.0.1', family: 6 }]) }), (error) => error.code === 'UNSAFE_DESTINATION');
