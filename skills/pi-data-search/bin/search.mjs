@@ -33,10 +33,11 @@ function safeOrigin(value) {
 }
 
 function isPrivateIpv4(address) {
-  const [a, b] = address.split('.').map(Number);
+  const [a, b, c] = address.split('.').map(Number);
   return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
-    || (a === 192 && (b === 168 || b === 0 || b === 88)) || (a === 100 && b >= 64 && b <= 127)
-    || (a === 198 && (b === 18 || b === 19 || b === 51)) || (a === 203 && b === 0) || a >= 224;
+    || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 198 && (b === 18 || b === 19)) || a >= 224
+    || (a === 192 && b === 0 && (c === 0 || c === 2)) || (a === 198 && b === 51 && c === 100)
+    || (a === 203 && b === 0 && c === 113) || (a === 192 && b === 88 && c === 99);
 }
 
 function ipv6Bytes(address) {
@@ -202,9 +203,10 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
   try {
     let current = String(url);
     let currentInit = init;
+    // The trusted endpoint keeps its exemption across same-origin hops only.
+    const trustedOrigin = allowPrivateNetwork ? new URL(String(url)).origin : null;
     for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-      // The trusted-endpoint exemption covers only the configured endpoint, never a redirect it returns.
-      await assertPublicDestination(current, { allowPrivateNetwork: allowPrivateNetwork && hop === 0 });
+      await assertPublicDestination(current, { allowPrivateNetwork: trustedOrigin !== null && new URL(current).origin === trustedOrigin });
       const response = await fetch(current, { ...currentInit, signal: controller.signal, redirect: 'manual' });
       if (GATED_STATUSES.has(response.status)) {
         await response.body?.cancel();

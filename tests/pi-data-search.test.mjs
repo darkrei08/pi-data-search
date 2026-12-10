@@ -127,6 +127,7 @@ test('rejects credentialed and private destinations unless explicitly allowed', 
     await assert.rejects(assertPublicDestination(url), (error) => ['UNSAFE_DESTINATION', 'INVALID_DESTINATION'].includes(error.code), url);
   }
   assert.equal(String(await assertPublicDestination('http://127.0.0.1:8080/x', { allowPrivateNetwork: true })), 'http://127.0.0.1:8080/x');
+  assert.equal(String(await assertPublicDestination('http://192.0.1.1/')), 'http://192.0.1.1/');
 });
 
 test('CLI refuses a private destination before contacting it', async () => {
@@ -232,6 +233,26 @@ test('a provider redirect does not inherit the local-endpoint exemption or the b
   } finally {
     await close(target.server);
     await close(elsewhere.server);
+    await close(crawl.server);
+  }
+});
+
+test('a local provider endpoint keeps its exemption across a same-origin redirect', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => {
+    if (req.url === '/crawl') { res.writeHead(303, { location: '/next' }); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ results: [{ url: `${target.url}/page`, markdown: '# Redirected answer' }] }));
+  });
+  try {
+    const { stdout } = await execFileAsync(process.execPath, [cli.pathname, '--url', `${target.url}/page`, '--json'], {
+      env: { ...process.env, CRAWL4AI_URL: `${crawl.url}/crawl`, CRAWL4AI_API_TOKEN: 'test-token', RESEARCH_ALLOW_PRIVATE_NETWORK: '1' },
+    });
+    const result = JSON.parse(stdout);
+    assert.equal(result.records[0].provider, 'crawl4ai');
+    assert.match(result.records[0].text, /Redirected answer/);
+  } finally {
+    await close(target.server);
     await close(crawl.server);
   }
 });
