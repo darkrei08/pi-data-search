@@ -243,7 +243,8 @@ export function deduplicate(records) {
     // Every alias of a merged record resolves to it, not only the first URL.
     if (!byKey.has(record.url)) byKey.set(record.url, existing);
     existing.providers = [...new Set([...existing.providers, record.provider, ...(record.providers || [])].filter(Boolean))];
-    existing.duplicateUrls = [...new Set([...(existing.duplicateUrls || []), record.url])];
+    // Only advertise an alias that actually resolves to this record.
+    if (byKey.get(record.url) === existing) existing.duplicateUrls = [...new Set([...(existing.duplicateUrls || []), record.url])];
     if (record.attempts || existing.attempts) existing.attempts = [...(existing.attempts || []), ...(record.attempts || [])];
   }
   // Alias keys can point at the same record; keep one entry per record in first-seen order.
@@ -255,7 +256,7 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
   let remaining = Math.max(0, Number(maxChars) || 0);
   let truncated = false;
   for (const record of records.slice(0, Math.max(0, Number(maxResults) || 0))) {
-    if (remaining <= 0) { truncated = true; break; }
+    if (remaining <= 0) break; // omitted already reports the dropped records
     const text = normalizeText(record.text);
     const clipped = text.length > remaining;
     const nextText = clipped ? `${text.slice(0, Math.max(0, remaining - 1))}…` : text;
@@ -436,7 +437,7 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
   }
 }
 
-function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays }) {
+function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays, updatedAt = null }) {
   // Every identity field is masked, not only the citation: an empty title falls back to the URL.
   const canonicalUrl = redactUrl(canonicalizeUrl(url));
   const displayTitle = normalizeText(title) || canonicalUrl;
@@ -447,7 +448,7 @@ function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays })
     provider,
     sourceType: classifySource(canonicalUrl),
     retrievedAt,
-    freshness: freshness({ maxAgeDays }),
+    freshness: freshness({ updatedAt, maxAgeDays }),
     retrieval: retrievalAge({ retrievedAt }),
     citation: { url: canonicalUrl, title: displayTitle, retrievedAt },
   };
@@ -491,6 +492,7 @@ async function fetchHttp(url, options) {
   const { response, body } = await request(url, { headers: { accept: 'text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8' } }, options);
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   const finalUrl = response.url || url;
+  const updatedAt = response.headers.get('last-modified');
   if (!body.trim()) throw errorWithCode('EMPTY_CONTENT', 'http returned an empty body');
   let jsonPayload;
   let isJson = false;
@@ -503,7 +505,7 @@ async function fetchHttp(url, options) {
     if (jsonError(jsonPayload)) throw errorWithCode('PROVIDER_FAILED', 'http JSON response is an application-level error');
     const text = payloadText(jsonPayload);
     if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'http JSON response carried no text');
-    return providerRecord({ url: finalUrl, provider: 'http', title: jsonPayload?.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
+    return providerRecord({ url: finalUrl, provider: 'http', title: jsonPayload?.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays, updatedAt });
   }
   if (looksBinary(contentType, response.raw || Buffer.alloc(0))) throw errorWithCode('UNSUPPORTED_FORMAT', 'http returned a binary document');
   const title = htmlTitle(body);
@@ -514,7 +516,7 @@ async function fetchHttp(url, options) {
   if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'destination returned a challenge page');
   if (kind === 'js-shell') throw errorWithCode('JS_SHELL', 'destination returned an empty JavaScript shell');
   if (kind === 'empty') throw errorWithCode('EMPTY_CONTENT', 'http returned no readable text');
-  return providerRecord({ url: finalUrl, provider: 'http', title, text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
+  return providerRecord({ url: finalUrl, provider: 'http', title, text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays, updatedAt });
 }
 
 async function fetchCrawl4ai(url, options) {
@@ -537,7 +539,12 @@ async function fetchPlaywright(url, options) {
     body: JSON.stringify({ url }),
   }, { ...options, allowPrivateNetwork: true });
   const payload = parseJson(body, 'playwright');
-  return providerRecord({ url: payload.url || url, provider: 'playwright', title: payload.title || '', text: payload.text || '', retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw errorWithCode('PROVIDER_FAILED', 'playwright returned an invalid payload');
+  if (payload.error || payload.success === false) throw errorWithCode('PROVIDER_FAILED', 'playwright reported an error');
+  if (payload.url && canonicalizeUrl(payload.url) !== canonicalizeUrl(url)) throw errorWithCode('URL_MISMATCH', 'playwright returned a different source URL');
+  const text = typeof payload.text === 'string' ? payload.text : typeof payload.markdown === 'string' ? payload.markdown : '';
+  if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'playwright returned no text');
+  return providerRecord({ url, provider: 'playwright', title: payload.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
 }
 
 export async function fetchResearch(url, overrides = {}) {

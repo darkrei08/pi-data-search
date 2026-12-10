@@ -619,3 +619,49 @@ test('duplicate aliases resolve to the merged record and bounding reports omissi
   assert.equal(bounded.omitted, 1);
   assert.equal(bounded.truncated, false);
 });
+
+test('bounding reports clipping and omission consistently', () => {
+  const two = [{ url: 'https://example.test/1', text: 'abcde' }, { url: 'https://example.test/2', text: 'x' }];
+  assert.deepEqual(boundContext(two, { maxResults: 5, maxChars: 5 }), { records: [two[0]], truncated: false, omitted: 1 });
+  const clipped = boundContext(two, { maxResults: 5, maxChars: 4 });
+  assert.equal(clipped.truncated, true);
+  assert.equal(clipped.records[0].text, 'abc…');
+});
+
+test('source freshness uses provider dates and retrieval stays separate', async () => {
+  const fixture = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html', 'last-modified': 'Wed, 01 Jan 2025 00:00:00 GMT' });
+    res.end('<html><body><p>dated page</p></body></html>');
+  });
+  try {
+    const { record } = await fetchResearch(`${fixture.url}/dated`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(record.freshness.status, 'stale');
+    assert.equal(record.retrieval.ageDays, 0);
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('Playwright payloads are validated like any other provider', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const responses = [
+    [{ code: 'URL_MISMATCH' }, { url: 'http://other.invalid/x', text: '# Other' }],
+    [{ code: 'EMPTY_CONTENT' }, { url: '', text: '' }],
+    [{ code: 'PROVIDER_FAILED' }, { error: 'boom', text: '# Looks like text' }],
+  ];
+  try {
+    for (const [expected, payload] of responses) {
+      const browser = await listen((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)); });
+      try {
+        await assert.rejects(fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: '', playwrightUrl: `${browser.url}/scrape`, enablePlaywright: true }), (error) => {
+          assert.equal(error.attempts.find((attempt) => attempt.provider === 'playwright').code, expected.code);
+          return true;
+        });
+      } finally {
+        await close(browser.server);
+      }
+    }
+  } finally {
+    await close(target.server);
+  }
+});
