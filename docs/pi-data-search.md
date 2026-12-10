@@ -2,6 +2,8 @@
 
 `skills/pi-data-search` is the Pi instruction contract and `skills/pi-data-search/bin/search.mjs` is its credential-safe, deterministic evidence helper.
 
+Routing ownership, the shared route graph, security parity and the evidence schema are defined in [routing-contract.md](routing-contract.md) (contract v1).
+
 The standalone repository owns these reusable assets. The [Data Research Stack](https://github.com/darkrei08/data-research-stack) owns service deployment and provider infrastructure. Use the stack's documented service endpoints when configured; do not copy its compose files, credentials, browser profiles, volumes, or generated setup files into this repository.
 
 ## Install
@@ -45,7 +47,7 @@ Choose one route owner from [`skills/pi-data-search/references/providers.md`](..
 - **Scrapling** owns resilient direct extraction against anti-bot or fingerprint protection through configured MCP/UI extraction.
 - **Scrape_01** owns durable datasets, checkpoints, deduplication, and repair, never ad-hoc search.
 
-Only the zero-dependency helper performs automatic fallback, and its route is exactly `HTTP -> configured Crawl4AI -> opt-in Playwright`. Pi must not fan out, duplicate a route through another provider, or silently switch an explicit route after an authorization or configuration failure.
+Within standalone Pi routing, only the zero-dependency helper performs automatic fallback, and its route is exactly `HTTP -> configured Crawl4AI -> opt-in Playwright` (deprecated in contract v1; see [routing-contract.md](routing-contract.md)). The stack's `runEscalatingRead` escalation is a separate, stack-owned route defined by the same contract. Pi must not fan out, duplicate a route through another provider, or silently switch an explicit route after an authorization or configuration failure.
 
 ## Research workflow
 
