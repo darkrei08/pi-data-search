@@ -490,6 +490,7 @@ test('HTTP responses are classified instead of trusted', async () => {
     '/docs-demo': { type: 'text/html', body: `<html><body><input type="password"><p>${'Documentation prose. '.repeat(80)}</p></body></html>` },
     '/shell-header': { type: 'text/html', body: '<html><body><header>MyApp</header><div>Loading...</div><script src="/app.js"></script></body></html>' },
     '/xls': { type: 'application/vnd.ms-excel', body: 'binary spreadsheet payload' },
+    '/docx': { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'PK\x03\x04binary document payload' },
     '/error-array': { type: 'application/json', body: '[{"error":"not found","status":404}]' },
     '/login-noform': { type: 'text/html', body: `<html><body><h1>Sign in</h1><input type="password">${'Legal copy. '.repeat(200)}</body></html>` },
   };
@@ -552,10 +553,12 @@ test('HTTP responses are classified instead of trusted', async () => {
       assert.equal(error.code, 'GATED_DESTINATION');
       return true;
     });
-    await assert.rejects(fetchResearch(`${fixture.url}/xls`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
-      assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
-      return true;
-    });
+    for (const path of ['/xls', '/docx']) {
+      await assert.rejects(fetchResearch(`${fixture.url}${path}`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+        assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT', path);
+        return true;
+      });
+    }
     await assert.rejects(fetchResearch(`${fixture.url}/error-array`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
       assert.equal(error.attempts[0].code, 'PROVIDER_FAILED');
       return true;

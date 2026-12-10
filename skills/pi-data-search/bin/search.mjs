@@ -261,8 +261,10 @@ const CHALLENGE_WEAK = /captcha/i;
 const LOGIN_PATTERN = /sign in|log in|login|password|authentication required|continue|username|forgot/i;
 
 function looksBinary(contentType, bytes) {
-  if (/(json|xml)/i.test(contentType)) return false;
-  if (BINARY_CONTENT_TYPE.test(contentType)) return true;
+  // Textual JSON/XML only: "openxmlformats" is a binary vendor type, not XML.
+  const essence = contentType.split(';')[0].trim();
+  const textual = essence === 'application/json' || essence === 'application/xml' || /\+(json|xml)$/.test(essence);
+  if (!textual && BINARY_CONTENT_TYPE.test(essence)) return true;
   const b = bytes;
   return (b.length >= 4 && b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) // %PDF
     || (b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && b[2] === 0x03 && b[3] === 0x04) // ZIP
@@ -278,10 +280,12 @@ function classifyHtml({ html, text, title }) {
   const hasPasswordField = /<input[^>]+type=["']?password/i.test(html);
   const looksLikeShell = /<script/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html);
   if (hasPasswordField && (LOGIN_PATTERN.test(text) || (/<form/i.test(html) && text.length < 400))) return 'login-wall';
-  // A gate title is decisive; the same words in long prose are not.
-  if (/attention required|just a moment|checking your browser|cf-challenge/i.test(title)) return 'challenge';
+  // A gate title is decisive on a short page or when the HTML carries challenge markers;
+  // the same words in a long essay are not.
+  const challengeMarkers = /cf-challenge|challenge-platform|_cf_chl|ray id|turnstile/i.test(html);
+  if (/attention required|just a moment|checking your browser|cf-challenge/i.test(title) && (text.length < 600 || challengeMarkers)) return 'challenge';
   if (text.length < 600 && CHALLENGE_STRONG.test(text)) return 'challenge';
-  if (CHALLENGE_WEAK.test(text) && text.length < 600 && looksLikeShell) return 'challenge';
+  if (CHALLENGE_WEAK.test(text) && text.length < 600 && (/<form/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html) || challengeMarkers)) return 'challenge';
   if (/\b(loading|please wait)\b/i.test(text) && text.length < 60 && looksLikeShell) return 'js-shell';
   if (!text) {
     if (/<script[^>]+src=/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html)) return 'js-shell';
