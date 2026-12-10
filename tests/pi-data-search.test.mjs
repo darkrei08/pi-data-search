@@ -77,9 +77,9 @@ test('deduplicates canonical URLs and repeated content, then bounds context', ()
   const unique = deduplicate(records);
   assert.equal(unique.length, 2);
   assert.deepEqual(unique[0].providers, ['http', 'crawl4ai']);
-  const bounded = boundContext(unique, { maxResults: 1, maxChars: 8 });
+  const bounded = boundContext(unique, { maxResults: 1, maxChars: 30 });
   assert.equal(bounded.records.length, 1);
-  assert.equal(bounded.records[0].text, 'same te…');
+  assert.equal(bounded.records[0].text, 'same t…');
   assert.equal(bounded.truncated, true);
   const colliding = deduplicate([
     { url: 'https://example.test/p?token=redacted', title: 'P', text: 'first', provider: 'http' },
@@ -100,6 +100,7 @@ test('collect returns citations and freshness for a successful HTTP fetch', asyn
     assert.equal(result.records[0].citation.url, `${fixture.url}/docs`);
     assert.equal(result.records[0].freshness.status, 'unknown');
     assert.equal(result.records[0].retrieval.ageDays, 0);
+    assert.deepEqual(result.records[0].duplicateUrls, []);
     assert.match(result.records[0].text, /Official answer/);
   } finally {
     await close(fixture.server);
@@ -132,7 +133,7 @@ test('falls back to the configured Crawl4AI route after HTTP failure', async () 
 });
 
 test('rejects credentialed and private destinations unless explicitly allowed', async () => {
-  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://192.0.0.1/', 'http://192.0.0.170/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:169.254.169.254]/', 'http://[fe80::1]/', 'http://[ff02::1]/', 'http://[fc00::1]/', 'http://[fd12:3456:789a::1]/', 'http://[fec0::1]/', 'http://[64:ff9b::7f00:1]/', 'http://[2002:7f00:1::]/', 'http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/', 'http://[2001:2::1]/', 'http://[2001:10::1]/', 'http://[2001:20::1]/', 'http://[2001:1f:ffff::1]/', 'http://[2001:20:1000::1]/', 'http://[0:1::1]/', 'http://[4000::1]/']) {
+  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://192.0.0.1/', 'http://192.0.0.170/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:169.254.169.254]/', 'http://[fe80::1]/', 'http://[ff02::1]/', 'http://[fc00::1]/', 'http://[fd12:3456:789a::1]/', 'http://[fec0::1]/', 'http://[64:ff9b::7f00:1]/', 'http://[2002:7f00:1::]/', 'http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/', 'http://[2001:2::1]/', 'http://[2001:10::1]/', 'http://[2001:20::1]/', 'http://[2001:1f:ffff::1]/', 'http://[2001:20:1000::1]/', 'http://[0:1::1]/', 'http://[4000::1]/', 'http://[::8.8.8.8]/']) {
     await assert.rejects(assertPublicDestination(url), (error) => ['UNSAFE_DESTINATION', 'INVALID_DESTINATION'].includes(error.code), url);
   }
   assert.equal(String(await assertPublicDestination('http://127.0.0.1:8080/x', { allowPrivateNetwork: true })), 'http://127.0.0.1:8080/x');
@@ -149,6 +150,14 @@ test('fails closed on mixed, empty, malformed or failed DNS answers', async () =
   await assert.rejects(assertPublicDestination('http://empty.test/', { lookupImpl: lookupReturning([]) }), (error) => error.code === 'UNSAFE_DESTINATION');
   await assert.rejects(assertPublicDestination('http://malformed.test/', { lookupImpl: lookupReturning([{ address: 'not-an-ip', family: 4 }]) }), (error) => error.code === 'UNSAFE_DESTINATION');
   await assert.rejects(assertPublicDestination('http://broken.test/', { lookupImpl: async () => { throw Object.assign(new Error('getaddrinfo ENOTFOUND'), { code: 'ENOTFOUND' }); } }), (error) => error.code === 'DNS_FAILED');
+  await assert.rejects(assertPublicDestination('http://slow.test/', { lookupImpl: () => new Promise(() => {}), timeoutMs: 30 }), (error) => error.code === 'TIMEOUT');
+  await assert.rejects(assertPublicDestination('http://example.test/', { lookupImpl: lookupReturning([{ address: '93.184.216.34', family: 4 }]), timeoutMs: 0 }), (error) => error.code === 'TIMEOUT');
+  await assert.rejects(fetchResearch('http://127.0.0.1:9/x'), (error) => {
+    assert.equal(error.code, 'UNSAFE_DESTINATION');
+    assert.equal(error.attempts[0].provider, 'http');
+    assert.equal(error.attempts[0].code, 'UNSAFE_DESTINATION');
+    return true;
+  });
 });
 
 test('CLI refuses a private destination before contacting it', async () => {
@@ -341,10 +350,10 @@ test('citations mask sensitive query values but keep the rest of the identity', 
   const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
   const crawl = await listen((req, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ results: [{ url: `http://alice:sup3rsecret@127.0.0.1:${new URL(target.url).port}/page?page=2&token=sup3rsecret&key=sup3rsecret&api-key=sup3rsecret`, markdown: '# Answer' }] }));
+    res.end(JSON.stringify({ results: [{ url: `http://alice:sup3rsecret@127.0.0.1:${new URL(target.url).port}/page?page=2&token=sup3rsecret&key=sup3rsecret&api-key=sup3rsecret&code=sup3rsecret`, markdown: '# Answer' }] }));
   });
   try {
-    const { record } = await fetchResearch(`${target.url}/page?page=2&token=sup3rsecret&key=sup3rsecret&api-key=sup3rsecret`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    const { record } = await fetchResearch(`${target.url}/page?page=2&token=sup3rsecret&key=sup3rsecret&api-key=sup3rsecret&code=sup3rsecret`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
     assert.match(record.citation.url, /page=2/);
     for (const field of [record.url, record.title, record.citation.url, record.citation.title]) {
       assert.doesNotMatch(field, /sup3rsecret|alice@/);
@@ -455,9 +464,18 @@ test('Crawl4AI failures and mismatched sources are not evidence', async () => {
   const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
   const responses = [
     [{ code: 'PROVIDER_FAILED' }, { success: false, results: [] }],
+    [{ code: 'PROVIDER_FAILED' }, { error: 'boom', success: true, results: [{ url: `${target.url}/page`, success: true, markdown: '# Ok' }] }],
     [{ code: 'URL_MISMATCH' }, { success: true, results: [{ url: 'http://other.invalid/x', success: true, markdown: '# Other' }] }],
     [{ code: 'EMPTY_CONTENT' }, { success: true, results: [] }],
     [{ code: 'PROVIDER_FAILED' }, { success: true, results: [{ url: `${target.url}/page`, success: false, markdown: '# Failed' }] }],
+    [{ code: 'PROVIDER_FAILED' }, { success: true, results: [{ url: `${target.url}/page`, success: true, error: 'boom', markdown: '# Looks fine' }] }],
+    [{ code: 'CHALLENGE_PAGE' }, { success: true, results: [{ url: `${target.url}/page`, success: true, markdown: 'Just a moment... checking your browser' }] }],
+    [{ code: 'GATED_DESTINATION' }, { success: true, results: [{ url: `${target.url}/page`, success: false, status_code: 429, markdown: '# Secret' }] }],
+    [{ code: 'GATED_DESTINATION' }, { success: false, results: [{ url: `${target.url}/page`, success: false, status_code: 401, markdown: '# Secret' }] }],
+    [{ code: 'GATED_DESTINATION' }, { success: true, results: [{ url: `${target.url}/other`, error: 'authentication required' }, { url: `${target.url}/page`, success: true, markdown: '# Ok' }] }],
+    [{ code: 'GATED_DESTINATION' }, { status: 429, success: true, results: [{ url: `${target.url}/page`, success: true, markdown: '# Ok' }] }],
+    [{ code: 'GATED_DESTINATION' }, { status_code: 429, success: true, results: [{ url: `${target.url}/page`, success: true, markdown: '# Ok' }] }],
+    [{ code: 'GATED_DESTINATION' }, { success: true, results: [{ url: `${target.url}/page`, success: true, html: '<form action="/enter"><input type="password"><button>Enter</button></form><p>Welcome back</p>', markdown: '' }] }],
   ];
   try {
     for (const [expected, payload] of responses) {
@@ -480,12 +498,35 @@ test('HTTP responses are classified instead of trusted', async () => {
   const pages = {
     '/login': { type: 'text/html', body: '<html><body><form action="/session"><input type="password" name="password"><button>Sign in</button></form></body></html>' },
     '/shell': { type: 'text/html', body: '<html><body><div id="root"></div><script src="/app.js"></script></body></html>' },
+    '/shell-titled': { type: 'text/html', body: '<html><head><title>My App</title></head><body><div id="root"></div><script src="/app.js"></script></body></html>' },
+    '/rtf': { type: 'application/rtf', body: '{\\rtf1\\ansi Hello}' },
+    '/title-token': { type: 'text/html', body: '<html><head><title>Docs https://example.com/path?token=secretvalue&amp;page=2</title></head><body><p>Ordinary documentation prose for readers.</p></body></html>' },
+    '/pdf-plain': { type: 'text/plain', body: `%PDF-1.4 ${'x'.repeat(100)}` },
     '/challenge': { type: 'text/html', body: '<html><body><p>Just a moment...</p></body></html>' },
     '/binary': { type: 'application/pdf', body: '%PDF-1.4 binary payload' },
     '/short': { type: 'text/html', body: '<html><body><p>ok</p></body></html>' },
     '/api': { type: 'application/json', body: '{"title":"API","text":"structured answer"}' },
     '/error': { type: 'application/json', body: '{"error":"unauthorized","message":"token expired"}' },
+    '/continue-page': { type: 'text/html', body: '<html><head><title>Continue</title></head><body><p>Continue reading the story of the harbour town and its lighthouse.</p></body></html>' },
     '/empty-json': { type: 'application/json', body: '{}' },
+    '/empty-results': { type: 'application/json', body: '{"results":[]}' },
+    '/rate-array': { type: 'application/json', body: '[{"status":429,"message":"too many requests"}]' },
+    '/pdf-json': { type: 'application/json', body: '%PDF-1.4 not json payload' },
+    '/results-gated': { type: 'application/json', body: '{"results":[{"status_code":429,"error":"rate limited"}]}' },
+    '/errors-rate': { type: 'application/json', body: '{"errors":[{"message":"Rate limit exceeded"}]}' },
+    '/status-rate': { type: 'application/json', body: '{"status":"rate_limited","message":"Retry later"}' },
+    '/status403': { type: 'application/json', body: '{"status_code":403,"content":"Private account dashboard"}' },
+    '/pdf-empty': { type: 'application/pdf', body: '' },
+    '/wasm': { type: 'application/wasm', body: Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]) },
+    '/captcha-required': { type: 'text/html', body: '<html><body><p>Captcha required. Please complete the check to continue.</p></body></html>' },
+    '/captcha-please': { type: 'text/html', body: '<html><body><p>Please complete the CAPTCHA to continue.</p></body></html>' },
+    '/login-read-long': { type: 'text/html', body: `<html><head><title>Story</title></head><body><p>${'Article prose. '.repeat(50)} Log in to read the full story.</p></body></html>` },
+    '/login-form-long': { type: 'text/html', body: `<html><body><form action="/enter"><button>Sign in to continue</button></form><p>${'Quarterly prose. '.repeat(60)}</p></body></html>` },
+    '/sso-long': { type: 'text/html', body: `<html><head><title>Sign in</title></head><body><a href="/sso/login">Sign in with your organization</a><p>${'Account access information. '.repeat(40)}</p></body></html>` },
+    '/oauth-long': { type: 'text/html', body: `<html><head><title>Welcome</title></head><body><form action="/oauth"><button>Continue with Google</button></form><p>${'Account information. '.repeat(40)}</p></body></html>` },
+    '/verify-long': { type: 'text/html', body: `<html><head><title>Welcome</title></head><body><p>Verify you are human to continue. ${'Please wait a moment. '.repeat(40)}</p></body></html>` },
+    '/signin-link-long': { type: 'text/html', body: `<html><head><title>Welcome</title></head><body><a href="/login">Sign in</a><p>${'Account information. '.repeat(40)}</p></body></html>` },
+    '/challenge-long': { type: 'text/html', body: `<html><body><p>${'Just a moment. Checking your browser. Verify you are human. '.repeat(15)}</p></body></html>` },
     '/vendor': { type: 'application/vnd.api+json', body: '{"data":{"id":"1"}}' },
     '/png': { type: 'text/html', body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
     '/login-long': { type: 'text/html', body: `<html><body><form action="/session"><input type="password"><button>Sign in</button></form><p>${'Terms and help copy. '.repeat(40)}</p></body></html>` },
@@ -500,12 +541,21 @@ test('HTTP responses are classified instead of trusted', async () => {
     '/docx-plain': { type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', body: 'plain document payload without magic bytes' },
     '/xlsx-plain': { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: 'plain spreadsheet payload without magic bytes' },
     '/title-challenge-long': { type: 'text/html', body: `<html><head><title>Just a moment in history</title></head><body><p>${'A long essay paragraph. '.repeat(40)}</p></body></html>` },
+    '/article-verify-mention': { type: 'text/html', body: `<html><head><title>Bot defense compared</title></head><body><p>${'Modern bot defense layers explained in detail. '.repeat(30)} The dialog asks you to verify you are human before commenting.</p></body></html>` },
     '/title-challenge-short': { type: 'text/html', body: '<html><head><title>Just a moment...</title></head><body><p>Please wait while we check your browser.</p></body></html>' },
     '/error-array': { type: 'application/json', body: '[{"error":"not found","status":404}]' },
+    '/idp-login': { type: 'text/html', body: '<html><body><form action="/sso"><button>Continue to sign in</button></form><p>Use your organization account to continue.</p></body></html>' },
+    '/login-no-keyword': { type: 'text/html', body: `<html><body><form action="/enter"><input type="password"><button>Enter</button></form><p>${'Quarterly report prose without any hint words. '.repeat(30)}</p></body></html>` },
     '/login-noform': { type: 'text/html', body: `<html><body><h1>Sign in</h1><input type="password">${'Legal copy. '.repeat(200)}</body></html>` },
   };
   let crawlRequests = 0;
   const fixture = await listen((req, res) => {
+    if (req.url === '/pdf-split') {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.write('%P');
+      setTimeout(() => { res.end(`DF-1.4 ${'x'.repeat(100)}`); }, 25);
+      return;
+    }
     const page = pages[req.url] || pages['/short'];
     res.writeHead(200, { 'content-type': page.type });
     res.end(page.body);
@@ -527,6 +577,14 @@ test('HTTP responses are classified instead of trusted', async () => {
     const shell = await fetchResearch(`${fixture.url}/shell`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
     assert.equal(shell.record.provider, 'crawl4ai');
     assert.equal(shell.attempts[0].code, 'JS_SHELL');
+    await assert.rejects(fetchResearch(`${fixture.url}/shell-titled`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'JS_SHELL');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/rtf`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
     assert.match(shell.record.text, /Rendered shell/);
     const crawlHitsBeforeChallenge = crawlRequests;
     await assert.rejects(fetchResearch(`${fixture.url}/challenge`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
@@ -545,8 +603,16 @@ test('HTTP responses are classified instead of trusted', async () => {
       assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
       return true;
     });
+    const crawlHitsBeforeBinary = crawlRequests;
+    await assert.rejects(fetchResearch(`${fixture.url}/binary`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+    assert.equal(crawlRequests, crawlHitsBeforeBinary);
     const article = await fetchResearch(`${fixture.url}/article`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
     assert.equal(article.record.provider, 'http');
+    const verifyMention = await fetchResearch(`${fixture.url}/article-verify-mention`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(verifyMention.record.provider, 'http');
     const titleLong = await fetchResearch(`${fixture.url}/title-challenge-long`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
     assert.equal(titleLong.record.provider, 'http');
     assert.match(titleLong.record.title, /Just a moment in history/);
@@ -566,6 +632,14 @@ test('HTTP responses are classified instead of trusted', async () => {
     });
     const inlineShell = await assert.rejects(fetchResearch(`${fixture.url}/shell-inline`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
       assert.equal(error.attempts[0].code, 'JS_SHELL');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/idp-login`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/login-no-keyword`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
       return true;
     });
     await assert.rejects(fetchResearch(`${fixture.url}/login-noform`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
@@ -589,13 +663,112 @@ test('HTTP responses are classified instead of trusted', async () => {
     const vendor = await fetchResearch(`${fixture.url}/vendor`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
     assert.match(vendor.record.text, /"data"/);
     await assert.rejects(fetchResearch(`${fixture.url}/error`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
-      assert.equal(error.attempts[0].code, 'PROVIDER_FAILED');
+      assert.equal(error.code, 'GATED_DESTINATION');
+      assert.equal(error.attempts[0].code, 'GATED_DESTINATION');
       return true;
     });
+    const continuePage = await fetchResearch(`${fixture.url}/continue-page`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(continuePage.record.provider, 'http');
     await assert.rejects(fetchResearch(`${fixture.url}/empty-json`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
       assert.equal(error.attempts[0].code, 'EMPTY_CONTENT');
       return true;
     });
+    await assert.rejects(fetchResearch(`${fixture.url}/empty-results`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'EMPTY_CONTENT');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/rate-array`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      assert.equal(error.attempts[0].code, 'GATED_DESTINATION');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/pdf-json`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/results-gated`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/errors-rate`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/status-rate`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/status403`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/pdf-empty`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/wasm`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/captcha-required`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'CHALLENGE_PAGE');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/captcha-please`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'CHALLENGE_PAGE');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/login-read-long`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    const repeated = await fetchResearch(`${fixture.url}/short?token=a&token=b&x=1`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(repeated.record.url.split('token=').length - 1, 2);
+    assert.equal(repeated.record.url.includes('token=a'), false);
+    await assert.rejects(fetchResearch(`${fixture.url}/pdf-split`, { allowPrivateNetwork: true, maxBytes: 16, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/login-form-long`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/sso-long`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/oauth-long`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/verify-long`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'CHALLENGE_PAGE');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/signin-link-long`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/challenge-long`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'CHALLENGE_PAGE');
+      return true;
+    });
+    const crawlHitsBeforeOversize = crawlRequests;
+    await assert.rejects(fetchResearch(`${fixture.url}/binary`, { allowPrivateNetwork: true, maxBytes: 16, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+    assert.equal(crawlRequests, crawlHitsBeforeOversize);
+    const crawlHitsBeforePlainPdf = crawlRequests;
+    await assert.rejects(fetchResearch(`${fixture.url}/pdf-plain`, { allowPrivateNetwork: true, maxBytes: 16, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+    assert.equal(crawlRequests, crawlHitsBeforePlainPdf);
+    const titled = await fetchResearch(`${fixture.url}/title-token`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(titled.record.title.includes('secretvalue'), false);
+    assert.equal(titled.record.citation.title.includes('secretvalue'), false);
+    assert.match(titled.record.citation.title, /<redacted>/);
     await assert.rejects(fetchResearch(`${fixture.url}/png`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
       assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
       return true;
@@ -631,7 +804,7 @@ test('duplicate aliases resolve to the merged record and bounding reports omissi
   assert.equal(merged.length, 2);
   assert.deepEqual(merged[0].providers, ['http', 'crawl4ai']);
   assert.deepEqual(merged[0].duplicateUrls, ['https://example.test/b']);
-  assert.equal(merged[0].attempts.length, 1);
+  assert.equal(merged[0].attempts.length, 0); // /b attempts stay with /b; only the retained URL's chain is reported
   assert.equal(merged[1].provider, 'playwright');
   const bounded = boundContext([{ url: 'https://example.test/1', text: 'one' }, { url: 'https://example.test/2', text: 'two' }], { maxResults: 1, maxChars: 100 });
   assert.equal(bounded.records.length, 1);
@@ -641,10 +814,19 @@ test('duplicate aliases resolve to the merged record and bounding reports omissi
 
 test('bounding reports clipping and omission consistently', () => {
   const two = [{ url: 'https://example.test/1', text: 'abcde' }, { url: 'https://example.test/2', text: 'x' }];
-  assert.deepEqual(boundContext(two, { maxResults: 5, maxChars: 5 }), { records: [two[0]], truncated: false, omitted: 1 });
-  const clipped = boundContext(two, { maxResults: 5, maxChars: 4 });
+  const overUrl = boundContext(two, { maxResults: 5, maxChars: 5 });
+  assert.equal(overUrl.records.length, 0);
+  assert.equal(overUrl.truncated, false);
+  assert.equal(overUrl.omitted, 2);
+  const clipped = boundContext(two, { maxResults: 5, maxChars: 26 });
   assert.equal(clipped.truncated, true);
   assert.equal(clipped.records[0].text, 'abc…');
+  const titled = [{ url: 'https://example.test/1', text: 'abcde', title: 'a very long title here', citation: { url: 'https://example.test/1', title: 'a very long title here' } }];
+  const titleBounded = boundContext(titled, { maxResults: 5, maxChars: 10 });
+  assert.equal(titleBounded.records.length, 0);
+  assert.equal(titleBounded.omitted, 1);
+  const titleFit = boundContext(titled, { maxResults: 5, maxChars: 52 });
+  assert.equal(titleFit.records[0].title.length * 2 + titleFit.records[0].text.length + 44 <= 52, true);
 });
 
 test('source freshness uses provider dates and retrieval stays separate', async () => {
@@ -667,6 +849,13 @@ test('Playwright payloads are validated like any other provider', async () => {
     [{ code: 'URL_MISMATCH' }, { url: 'http://other.invalid/x', text: '# Other' }],
     [{ code: 'EMPTY_CONTENT' }, { url: '', text: '' }],
     [{ code: 'PROVIDER_FAILED' }, { error: 'boom', text: '# Looks like text' }],
+    [{ code: 'CHALLENGE_PAGE' }, { url: '', text: 'Just a moment... checking your browser, verify you are human' }],
+    [{ code: 'GATED_DESTINATION' }, { url: '', text: 'Log in to continue' }],
+    [{ code: 'GATED_DESTINATION' }, { url: '', title: 'Login', text: 'Authentication required' }],
+    [{ code: 'GATED_DESTINATION' }, { url: '', title: 'Sign In', text: 'Continue with Google' }],
+    [{ code: 'GATED_DESTINATION' }, { url: '', status_code: 403, text: '# Secret' }],
+    [{ code: 'GATED_DESTINATION' }, { url: '', status_code: '429', text: '# Secret' }],
+    [{ code: 'PROVIDER_FAILED' }, { url: '', status_code: '500', text: '# Secret' }],
   ];
   try {
     for (const [expected, payload] of responses) {

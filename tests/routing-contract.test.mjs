@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
+import { GATED_STATUSES, STOP_CODES } from '../skills/pi-data-search/bin/search.mjs';
+
 const read = (relative) => readFileSync(new URL(relative, import.meta.url), 'utf8');
 const contract = read('../docs/routing-contract.md');
 const helper = read('../skills/pi-data-search/bin/search.mjs');
@@ -23,9 +25,8 @@ test('helper provider order matches the contract route', () => {
 });
 
 test('stop codes stay aligned between contract and code', () => {
-  for (const code of ['GATED_DESTINATION', 'UNSAFE_DESTINATION', 'CHALLENGE_PAGE']) {
-    assert.ok(helper.includes(`'${code}'`), `${code} missing from helper stop handling`);
-  }
+  assert.deepEqual([...GATED_STATUSES].sort((a, b) => a - b), [401, 403, 407, 429]);
+  assert.deepEqual([...STOP_CODES].sort(), ['CHALLENGE_PAGE', 'GATED_DESTINATION', 'UNSAFE_DESTINATION', 'UNSUPPORTED_FORMAT']);
   assert.match(contract, /401.*403.*407.*429/s);
   assert.match(contract, /login wall or challenge page/);
 });
@@ -41,6 +42,6 @@ test('evidence schema fields stay documented together', () => {
 
 test('retired routes are marked, not silently present', () => {
   assert.match(contract, /Lightpanda is retired/);
-  assert.match(contract, /stack Playwright service was retired/);
+  assert.match(contract, /Playwright scrape service was retired/);
   assert.match(skill, /HTTP -> configured Crawl4AI -> opt-in Playwright/);
 });
