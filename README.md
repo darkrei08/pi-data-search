@@ -4,6 +4,12 @@ Standalone reusable Data Search Pi skill with a zero-dependency Node.js evidence
 
 This repository owns the reusable skill, helper, tests, and documentation. The [Data Research Stack](https://github.com/darkrei08/data-research-stack) owns service deployment, provider infrastructure, and stack-specific evidence. This repository does not include stack services, credentials, browser profiles, compose files, or data volumes.
 
+## Architecture
+
+![pi-data-search architecture: research request, one route owner, search.mjs helper chain HTTP then Crawl4AI then opt-in Playwright, explicit Pi routes, bounded cited evidence JSON](docs/archify/pi-data-search.svg)
+
+The helper's only automatic chain is HTTP → configured Crawl4AI → opt-in Playwright, once per provider. Firecrawl, Lightpanda, BrowserOS, Scrapling, and Scrape_01 are explicit Pi routes, never helper fallbacks. *BrowserOS authenticated sessions require explicit human authorization.
+
 ## Install
 
 Clone the repository and install the skill for Pi:

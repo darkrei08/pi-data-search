@@ -2,6 +2,8 @@
 
 `skills/pi-data-search` is the Pi instruction contract and `skills/pi-data-search/bin/search.mjs` is its credential-safe, deterministic evidence helper.
 
+Routing ownership, the shared route graph, security parity and the evidence schema are defined in [routing-contract.md](routing-contract.md) (contract v1).
+
 The standalone repository owns these reusable assets. The [Data Research Stack](https://github.com/darkrei08/data-research-stack) owns service deployment and provider infrastructure. Use the stack's documented service endpoints when configured; do not copy its compose files, credentials, browser profiles, volumes, or generated setup files into this repository.
 
 ## Install
@@ -24,7 +26,7 @@ node skills/pi-data-search/bin/search.mjs \
 | --- | --- | --- |
 | `RESEARCH_HTTP_TIMEOUT_MS` | `10000` | Per-provider request timeout |
 | `RESEARCH_MAX_BYTES` | `2000000` | Maximum response bytes before parsing |
-| `RESEARCH_MAX_AGE_DAYS` | `30` | Freshness threshold when no publication/update date is available |
+| `RESEARCH_MAX_AGE_DAYS` | `30` | Freshness threshold for a source publication/update date; retrieval age is reported separately in `retrieval.ageDays` |
 | `CRAWL4AI_URL` | unset | Full Crawl4AI endpoint, normally `http://127.0.0.1:11235/crawl` in the stack |
 | `CRAWL4AI_API_TOKEN` | unset | Crawl4AI bearer token; keep it in ignored environment configuration |
 | `PLAYWRIGHT_URL` | unset | Full Playwright endpoint, normally `http://127.0.0.1:3000/scrape` in the stack |
@@ -45,7 +47,7 @@ Choose one route owner from [`skills/pi-data-search/references/providers.md`](..
 - **Scrapling** owns resilient direct extraction against anti-bot or fingerprint protection through configured MCP/UI extraction.
 - **Scrape_01** owns durable datasets, checkpoints, deduplication, and repair, never ad-hoc search.
 
-Only the zero-dependency helper performs automatic fallback, and its route is exactly `HTTP -> configured Crawl4AI -> opt-in Playwright`. Pi must not fan out, duplicate a route through another provider, or silently switch an explicit route after an authorization or configuration failure.
+Within standalone Pi routing, only the zero-dependency helper performs automatic fallback, and its route is exactly `HTTP -> configured Crawl4AI -> opt-in Playwright` (deprecated in contract v1; see [routing-contract.md](routing-contract.md)). The stack's `runEscalatingRead` escalation is a separate, stack-owned route defined by the same contract. Pi must not fan out, duplicate a route through another provider, or silently switch an explicit route after an authorization or configuration failure.
 
 ## Research workflow
 
@@ -53,7 +55,7 @@ Only the zero-dependency helper performs automatic fallback, and its route is ex
 - **Technical documentation**: prefer an official documentation URL or Context7 when available. Record the library/version and retrieval time.
 - **GitHub**: prefer repository, release, issue, or source URLs. Keep canonical URLs and distinguish source facts from inferred behavior.
 - **Comparisons**: collect at least two independent canonical sources, deduplicate them, record disagreements, and cite every conclusion.
-- **Freshness**: `fresh` means the retrieved or known source date is within `RESEARCH_MAX_AGE_DAYS`; `stale` means older; `unknown` means no trustworthy date. Do not silently treat unknown as fresh.
+- **Freshness**: `fresh` means the source publication/update date is within `RESEARCH_MAX_AGE_DAYS`; `stale` means older; `unknown` means no trustworthy source date. Retrieval age is a separate field (`retrieval.ageDays`): a recent retrieval never makes a source look recently published. Do not silently treat unknown as fresh.
 - **Fallback**: follow only the selected matrix row. For helper-owned URLs, use HTTP, then configured Crawl4AI, then opt-in Playwright once each; explicit Firecrawl, Lightpanda, BrowserOS, Scrapling, and Scrape_01 routes do not become automatic attempts. If a provider is unavailable, preserve its attempt error and continue without inventing evidence.
 
 ## Output contract
