@@ -201,12 +201,20 @@ function parseDate(value) {
   return Number.isFinite(time) ? time : null;
 }
 
-export function freshness({ retrievedAt, publishedAt = null, updatedAt = null, now = new Date().toISOString(), maxAgeDays = 30 } = {}) {
-  const sourceTime = parseDate(updatedAt) ?? parseDate(publishedAt) ?? parseDate(retrievedAt);
+// Source freshness only: a recent retrieval never makes a source look recently published.
+export function freshness({ publishedAt = null, updatedAt = null, now = new Date().toISOString(), maxAgeDays = 30 } = {}) {
+  const sourceTime = parseDate(updatedAt) ?? parseDate(publishedAt);
   const nowTime = parseDate(now);
   if (sourceTime === null || nowTime === null || sourceTime > nowTime) return { status: 'unknown', ageDays: null };
   const ageDays = Math.floor((nowTime - sourceTime) / 86_400_000);
   return { status: ageDays <= Number(maxAgeDays) ? 'fresh' : 'stale', ageDays };
+}
+
+export function retrievalAge({ retrievedAt, now = new Date().toISOString() } = {}) {
+  const at = parseDate(retrievedAt);
+  const nowTime = parseDate(now);
+  if (at === null || nowTime === null || at > nowTime) return { at: retrievedAt ?? null, ageDays: null };
+  return { at: retrievedAt, ageDays: Math.floor((nowTime - at) / 86_400_000) };
 }
 
 function normalizeText(value) {
@@ -232,10 +240,14 @@ export function deduplicate(records) {
       byFingerprint.set(fingerprint, record);
       continue;
     }
+    // Every alias of a merged record resolves to it, not only the first URL.
+    if (!byKey.has(record.url)) byKey.set(record.url, existing);
     existing.providers = [...new Set([...existing.providers, record.provider, ...(record.providers || [])].filter(Boolean))];
     existing.duplicateUrls = [...new Set([...(existing.duplicateUrls || []), record.url])];
+    if (record.attempts || existing.attempts) existing.attempts = [...(existing.attempts || []), ...(record.attempts || [])];
   }
-  return [...byKey.values()];
+  // Alias keys can point at the same record; keep one entry per record in first-seen order.
+  return [...new Set(byKey.values())];
 }
 
 export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {}) {
@@ -435,7 +447,8 @@ function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays })
     provider,
     sourceType: classifySource(canonicalUrl),
     retrievedAt,
-    freshness: freshness({ retrievedAt, maxAgeDays }),
+    freshness: freshness({ maxAgeDays }),
+    retrieval: retrievalAge({ retrievedAt }),
     citation: { url: canonicalUrl, title: displayTitle, retrievedAt },
   };
 }
@@ -589,8 +602,11 @@ export async function collect(urls, options = {}) {
   const records = [];
   const failures = [];
   for (const url of urls) {
-    try { records.push((await fetchResearch(url, options)).record); }
-    catch (error) { failures.push({ url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] }); }
+    try {
+      const { record, attempts } = await fetchResearch(url, options);
+      // A later provider answering does not erase the failed attempts before it.
+      records.push({ ...record, attempts });
+    } catch (error) { failures.push({ url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] }); }
   }
   const bounded = boundContext(deduplicate(records), options);
   return { records: bounded.records, failures, truncated: bounded.truncated, omitted: bounded.omitted };

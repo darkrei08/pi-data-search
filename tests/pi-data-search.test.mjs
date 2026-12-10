@@ -61,7 +61,9 @@ test('canonicalizes sources and reports freshness without guessing publication d
   assert.equal(canonicalizeUrl('https://github.com/acme/repo?utm_source=x&b=2&a=1#readme'), 'https://github.com/acme/repo?a=1&b=2');
   assert.equal(classifySource('https://github.com/acme/repo/blob/main/README.md'), 'github');
   assert.equal(classifySource('https://docs.example.test/api'), 'documentation');
-  assert.deepEqual(freshness({ retrievedAt: '2026-10-27T00:00:00Z', now: '2026-10-27T01:00:00Z', maxAgeDays: 1 }), { status: 'fresh', ageDays: 0 });
+  assert.deepEqual(freshness({ retrievedAt: '2026-10-27T00:00:00Z', now: '2026-10-27T01:00:00Z', maxAgeDays: 1 }), { status: 'unknown', ageDays: null });
+  assert.deepEqual(freshness({ publishedAt: '2026-10-27T00:00:00Z', now: '2026-10-27T01:00:00Z', maxAgeDays: 1 }), { status: 'fresh', ageDays: 0 });
+  assert.deepEqual(freshness({ publishedAt: '2026-09-01T00:00:00Z', now: '2026-10-27T01:00:00Z', maxAgeDays: 30 }), { status: 'stale', ageDays: 56 });
   assert.deepEqual(freshness({ retrievedAt: null, now: '2026-10-27T01:00:00Z', maxAgeDays: 1 }), { status: 'unknown', ageDays: null });
 });
 
@@ -95,7 +97,8 @@ test('collect returns citations and freshness for a successful HTTP fetch', asyn
     assert.equal(result.records.length, 1);
     assert.equal(result.records[0].provider, 'http');
     assert.equal(result.records[0].citation.url, `${fixture.url}/docs`);
-    assert.equal(result.records[0].freshness.status, 'fresh');
+    assert.equal(result.records[0].freshness.status, 'unknown');
+    assert.equal(result.records[0].retrieval.ageDays, 0);
     assert.match(result.records[0].text, /Official answer/);
   } finally {
     await close(fixture.server);
@@ -582,4 +585,37 @@ test('HTTP responses are classified instead of trusted', async () => {
     await close(fixture.server);
     await close(crawl.server);
   }
+});
+
+test('a successful fallback keeps the earlier failed attempts', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ results: [{ url: `${target.url}/page`, markdown: '# Fallback answer' }] }));
+  });
+  try {
+    const result = await collect([`${target.url}/page`], { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' });
+    assert.equal(result.records[0].provider, 'crawl4ai');
+    assert.deepEqual(result.records[0].attempts.map((attempt) => [attempt.provider, attempt.code]), [['http', 'HTTP_ERROR']]);
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('duplicate aliases resolve to the merged record and bounding reports omissions', () => {
+  const merged = deduplicate([
+    { url: 'https://example.test/a', title: 'A', text: 'same', provider: 'http', attempts: [] },
+    { url: 'https://example.test/b', title: 'B', text: 'same', provider: 'crawl4ai', attempts: [{ provider: 'crawl4ai', code: 'EMPTY_CONTENT' }] },
+    { url: 'https://example.test/b', title: 'B', text: 'other', provider: 'playwright', attempts: [] },
+  ]);
+  assert.equal(merged.length, 2);
+  assert.deepEqual(merged[0].providers, ['http', 'crawl4ai']);
+  assert.deepEqual(merged[0].duplicateUrls, ['https://example.test/b']);
+  assert.equal(merged[0].attempts.length, 1);
+  assert.equal(merged[1].provider, 'playwright');
+  const bounded = boundContext([{ url: 'https://example.test/1', text: 'one' }, { url: 'https://example.test/2', text: 'two' }], { maxResults: 1, maxChars: 100 });
+  assert.equal(bounded.records.length, 1);
+  assert.equal(bounded.omitted, 1);
+  assert.equal(bounded.truncated, false);
 });
