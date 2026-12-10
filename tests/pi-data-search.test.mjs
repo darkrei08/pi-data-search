@@ -484,6 +484,11 @@ test('HTTP responses are classified instead of trusted', async () => {
     '/png': { type: 'text/html', body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
     '/login-long': { type: 'text/html', body: `<html><body><form action="/session"><input type="password"><button>Sign in</button></form><p>${'Terms and help copy. '.repeat(40)}</p></body></html>` },
     '/shell-loading': { type: 'text/html', body: '<html><body><div id="root">Loading...</div><script src="/app.js"></script></body></html>' },
+    '/shell-inline': { type: 'text/html', body: '<html><body><div>Loading...</div><script>boot()</script></body></html>' },
+    '/article': { type: 'text/html', body: `<html><head><title>The challenge of scaling</title></head><body><p>${'A long article about bot defense and captcha widgets. '.repeat(30)}</p></body></html>` },
+    '/xls': { type: 'application/vnd.ms-excel', body: 'binary spreadsheet payload' },
+    '/error-array': { type: 'application/json', body: '[{"error":"not found","status":404}]' },
+    '/login-noform': { type: 'text/html', body: `<html><body><h1>Sign in</h1><input type="password">${'Legal copy. '.repeat(200)}</body></html>` },
   };
   let crawlRequests = 0;
   const fixture = await listen((req, res) => {
@@ -524,6 +529,24 @@ test('HTTP responses are classified instead of trusted', async () => {
     assert.equal(loadingShell.record.provider, 'crawl4ai');
     await assert.rejects(fetchResearch(`${fixture.url}/binary`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
       assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+    const article = await fetchResearch(`${fixture.url}/article`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(article.record.provider, 'http');
+    const inlineShell = await assert.rejects(fetchResearch(`${fixture.url}/shell-inline`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'JS_SHELL');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/login-noform`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/xls`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'UNSUPPORTED_FORMAT');
+      return true;
+    });
+    await assert.rejects(fetchResearch(`${fixture.url}/error-array`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.attempts[0].code, 'PROVIDER_FAILED');
       return true;
     });
     const short = await fetchResearch(`${fixture.url}/short`, { allowPrivateNetwork: true, crawl4aiUrl: '' });

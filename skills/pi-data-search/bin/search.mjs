@@ -254,9 +254,11 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
   return { records: result, truncated, omitted: Math.max(0, records.length - result.length) };
 }
 
-const BINARY_CONTENT_TYPE = /^(application\/(pdf|octet-stream|zip|gzip)|image\/|audio\/|video\/)/i;
-const CHALLENGE_PATTERN = /just a moment|checking your browser|cf-challenge|verify you are human|enable javascript and cookies|captcha/i;
-const LOGIN_PATTERN = /sign in|log in|login|password|authentication required/i;
+const BINARY_CONTENT_TYPE = /^(application\/(pdf|octet-stream|zip|gzip|vnd\.)|image\/|audio\/|video\/)/i;
+// Gate-specific strings may appear anywhere; a bare "captcha" needs structure and brevity.
+const CHALLENGE_STRONG = /just a moment|checking your browser|cf-challenge|verify you are human|enable javascript and cookies/i;
+const CHALLENGE_WEAK = /captcha/i;
+const LOGIN_PATTERN = /sign in|log in|login|password|authentication required|continue|username|forgot/i;
 
 function looksBinary(contentType, bytes) {
   if (/json/i.test(contentType)) return false;
@@ -267,20 +269,29 @@ function looksBinary(contentType, bytes) {
     || (b.length >= 4 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) // PNG
     || (b.length >= 4 && b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38) // GIF
     || (b.length >= 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) // JPEG
-    || (b.length >= 2 && b[0] === 0x1f && b[1] === 0x8b); // gzip
+    || (b.length >= 2 && b[0] === 0x1f && b[1] === 0x8b) // gzip
+    || (b.length >= 4 && b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0); // OLE document
 }
 
 // Structural signals only: a short page is not rejected for being short.
 function classifyHtml({ html, text, title }) {
-  if (/attention required|just a moment|challenge/i.test(title) || CHALLENGE_PATTERN.test(text)) return 'challenge';
   const hasPasswordField = /<input[^>]+type=["']?password/i.test(html);
-  if (hasPasswordField && (/<form/i.test(html) || text.length < 400) && (text.length < 400 || LOGIN_PATTERN.test(text))) return 'login-wall';
-  if (/^(loading|please wait)\b/i.test(text) && text.length < 40 && (/<script[^>]+src=/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html))) return 'js-shell';
+  const looksLikeShell = /<script/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html);
+  if (hasPasswordField && (text.length < 1500 || LOGIN_PATTERN.test(text))) return 'login-wall';
+  if (CHALLENGE_STRONG.test(title) || CHALLENGE_STRONG.test(text)) return 'challenge';
+  if (CHALLENGE_WEAK.test(text) && text.length < 600 && looksLikeShell) return 'challenge';
+  if (/^(loading|please wait)\b/i.test(text) && text.length < 40 && looksLikeShell) return 'js-shell';
   if (!text) {
     if (/<script[^>]+src=/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html)) return 'js-shell';
     return 'empty';
   }
   return 'content';
+}
+
+function jsonError(payload) {
+  if (Array.isArray(payload)) return payload.length > 0 && payload.every((entry) => entry && typeof entry === 'object' && (entry.error || entry.errors || entry.status === 'error'));
+  if (!payload || typeof payload !== 'object') return false;
+  return Boolean(payload.error || payload.errors || payload.success === false || payload.ok === false || payload.status === 'error');
 }
 
 function payloadText(payload) {
@@ -459,13 +470,18 @@ async function fetchHttp(url, options) {
   const contentType = (response.headers.get('content-type') || '').toLowerCase();
   const finalUrl = response.url || url;
   if (!body.trim()) throw errorWithCode('EMPTY_CONTENT', 'http returned an empty body');
-  if (contentType.includes('json')) {
-    const payload = parseJson(body, 'http');
-    const failed = Array.isArray(payload) ? false : payload && typeof payload === 'object' && (payload.error || payload.success === false || payload.ok === false);
-    if (failed) throw errorWithCode('PROVIDER_FAILED', 'http JSON response is an application-level error');
-    const text = payloadText(payload);
+  let jsonPayload;
+  let isJson = false;
+  if (contentType.includes('json') || /^[\[{]/.test(body.trimStart())) {
+    try { jsonPayload = JSON.parse(body); isJson = true; } catch {
+      if (contentType.includes('json')) throw errorWithCode('MALFORMED_JSON', 'http returned malformed JSON');
+    }
+  }
+  if (isJson) {
+    if (jsonError(jsonPayload)) throw errorWithCode('PROVIDER_FAILED', 'http JSON response is an application-level error');
+    const text = payloadText(jsonPayload);
     if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'http JSON response carried no text');
-    return providerRecord({ url: finalUrl, provider: 'http', title: payload?.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
+    return providerRecord({ url: finalUrl, provider: 'http', title: jsonPayload?.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
   }
   if (looksBinary(contentType, response.raw || Buffer.alloc(0))) throw errorWithCode('UNSUPPORTED_FORMAT', 'http returned a binary document');
   const title = htmlTitle(body);
