@@ -11,6 +11,7 @@ import {
   freshness,
   deduplicate,
   boundContext,
+  assertPublicDestination,
 } from '../skills/pi-data-search/bin/search.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -81,7 +82,7 @@ test('CLI returns citations and freshness for a successful HTTP fetch', async ()
     res.end('<html><head><title>Fixture docs</title></head><body><h1>Official answer</h1><p>Use the documented API.</p></body></html>');
   });
   try {
-    const { stdout } = await execFileAsync(process.execPath, [cli.pathname, '--url', `${fixture.url}/docs`, '--json'], { env: { ...process.env, CRAWL4AI_URL: '' } });
+    const { stdout } = await execFileAsync(process.execPath, [cli.pathname, '--url', `${fixture.url}/docs`, '--json'], { env: { ...process.env, CRAWL4AI_URL: '', RESEARCH_ALLOW_PRIVATE_NETWORK: '1' } });
     const result = JSON.parse(stdout);
     assert.equal(result.records.length, 1);
     assert.equal(result.records[0].provider, 'http');
@@ -109,7 +110,7 @@ test('CLI falls back to the configured Crawl4AI route after HTTP failure', async
   });
   try {
     const { stdout } = await execFileAsync(process.execPath, [cli.pathname, '--url', `${target.url}/page`, '--json'], {
-      env: { ...process.env, CRAWL4AI_URL: `${crawl.url}/crawl`, CRAWL4AI_API_TOKEN: 'test-token' },
+      env: { ...process.env, CRAWL4AI_URL: `${crawl.url}/crawl`, CRAWL4AI_API_TOKEN: 'test-token', RESEARCH_ALLOW_PRIVATE_NETWORK: '1' },
     });
     const result = JSON.parse(stdout);
     assert.equal(result.records[0].provider, 'crawl4ai');
@@ -121,6 +122,84 @@ test('CLI falls back to the configured Crawl4AI route after HTTP failure', async
   }
 });
 
+test('rejects credentialed and private destinations unless explicitly allowed', async () => {
+  for (const url of ['file:///etc/passwd', 'http://user:pass@example.com/', 'http://localhost:8080/', 'http://127.0.0.1:8080/', 'http://10.1.2.3/', 'http://[::1]/', 'http://169.254.169.254/latest/meta-data/']) {
+    await assert.rejects(assertPublicDestination(url), (error) => ['UNSAFE_DESTINATION', 'INVALID_DESTINATION'].includes(error.code), url);
+  }
+  assert.equal(String(await assertPublicDestination('http://127.0.0.1:8080/x', { allowPrivateNetwork: true })), 'http://127.0.0.1:8080/x');
+});
+
+test('CLI refuses a private destination before contacting it', async () => {
+  let requests = 0;
+  const fixture = await listen((req, res) => { requests += 1; res.writeHead(200); res.end('should not be reached'); });
+  try {
+    await assert.rejects(
+      execFileAsync(process.execPath, [cli.pathname, '--url', `${fixture.url}/page`, '--json']),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stderr, /unsafe_destination/);
+        return true;
+      },
+    );
+    assert.equal(requests, 0);
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('CLI stops on a gated response instead of escalating to another provider', async () => {
+  let crawlRequests = 0;
+  const target = await listen((req, res) => { res.writeHead(401); res.end('auth required'); });
+  const crawl = await listen((req, res) => { crawlRequests += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); });
+  try {
+    await assert.rejects(
+      execFileAsync(process.execPath, [cli.pathname, '--url', `${target.url}/private`, '--json'], {
+        env: { ...process.env, CRAWL4AI_URL: `${crawl.url}/crawl`, CRAWL4AI_API_TOKEN: 'test-token', RESEARCH_ALLOW_PRIVATE_NETWORK: '1' },
+      }),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.match(error.stdout + error.stderr, /gated_destination/);
+        assert.doesNotMatch(error.stdout + error.stderr, /test-token/);
+        return true;
+      },
+    );
+    assert.equal(crawlRequests, 0);
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('CLI does not follow a redirect to a credentialed URL or leak the credential', async () => {
+  const fixture = await listen((req, res) => {
+    res.writeHead(302, { location: 'http://user:sup3rsecret@127.0.0.1:1/next' });
+    res.end();
+  });
+  try {
+    await assert.rejects(
+      execFileAsync(process.execPath, [cli.pathname, '--url', `${fixture.url}/start`, '--json'], { env: { ...process.env, CRAWL4AI_URL: '', RESEARCH_ALLOW_PRIVATE_NETWORK: '1' } }),
+      (error) => {
+        assert.equal(error.code, 1);
+        assert.doesNotMatch(error.stdout + error.stderr, /sup3rsecret/);
+        return true;
+      },
+    );
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('CLI rejects a non-numeric bound instead of silently returning nothing', async () => {
+  await assert.rejects(
+    execFileAsync(process.execPath, [cli.pathname, '--url', 'http://127.0.0.1:1/x', '--max-results', 'abc']),
+    (error) => {
+      assert.equal(error.code, 1);
+      assert.match(error.stderr, /invalid_request/);
+      return true;
+    },
+  );
+});
+
 test('CLI reports provider exhaustion without leaking credentials', async () => {
   const target = await listen((req, res) => {
     res.writeHead(503);
@@ -129,7 +208,7 @@ test('CLI reports provider exhaustion without leaking credentials', async () => 
   try {
     await assert.rejects(
       execFileAsync(process.execPath, [cli.pathname, '--url', `${target.url}/page`, '--json'], {
-        env: { ...process.env, CRAWL4AI_URL: `${target.url}/crawl`, CRAWL4AI_API_TOKEN: 'secret-token', RESEARCH_ENABLE_PLAYWRIGHT: '0' },
+        env: { ...process.env, CRAWL4AI_URL: `${target.url}/crawl`, CRAWL4AI_API_TOKEN: 'secret-token', RESEARCH_ENABLE_PLAYWRIGHT: '0', RESEARCH_ALLOW_PRIVATE_NETWORK: '1' },
       }),
       (error) => {
         assert.equal(error.code, 1);

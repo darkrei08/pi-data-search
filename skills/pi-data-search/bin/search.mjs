@@ -1,19 +1,74 @@
 #!/usr/bin/env node
 
 import { createHash } from 'node:crypto';
+import { lookup } from 'node:dns/promises';
+import { isIP } from 'node:net';
+import { pathToFileURL } from 'node:url';
 
 const DEFAULT_MAX_BYTES = 2_000_000;
 const DEFAULT_TIMEOUT_MS = 10_000;
+const MAX_REDIRECTS = 5;
 const TRACKING_PARAMS = new Set(['fbclid', 'gclid', 'ref', 'referrer']);
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+// A gated destination is an access decision, not a provider outage: escalate no further.
+const GATED_STATUSES = new Set([401, 403, 407, 429]);
+const STOP_CODES = new Set(['GATED_DESTINATION', 'UNSAFE_DESTINATION']);
 
-function requireHttpUrl(value) {
-  const url = new URL(String(value));
-  if (!/^https?:$/.test(url.protocol)) throw new Error(`url must use http or https: ${value}`);
+function errorWithCode(code, message) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+function parseHttpUrl(value) {
+  let url;
+  try { url = new URL(String(value)); } catch { throw errorWithCode('INVALID_DESTINATION', 'url is not a valid URL'); }
+  if (!/^https?:$/.test(url.protocol)) throw errorWithCode('UNSAFE_DESTINATION', 'url must use http or https');
+  return url;
+}
+
+// Never echo userinfo, query parameters or tokens: they routinely carry credentials.
+function safeOrigin(value) {
+  try { const url = new URL(String(value)); return `${url.protocol}//${url.host}${url.pathname}`; } catch { return '<invalid url>'; }
+}
+
+function isPrivateAddress(address) {
+  const family = isIP(address);
+  if (family === 4) {
+    const [a, b] = address.split('.').map(Number);
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31)
+      || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+  }
+  if (family === 6) {
+    const v = address.toLowerCase();
+    return v === '::' || v === '::1' || v.startsWith('fe80') || v.startsWith('fc') || v.startsWith('fd')
+      || v.startsWith('::ffff:127.') || v.startsWith('::ffff:10.') || v.startsWith('::ffff:192.168.') || v.startsWith('::ffff:169.254.');
+  }
+  return false;
+}
+
+function isLocalHostname(hostname) {
+  const host = hostname.toLowerCase().replace(/\.$/, '');
+  return host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local');
+}
+
+// Public research destinations only. Explicitly configured provider endpoints pass
+// allowPrivateNetwork, because pointing at 127.0.0.1 is their normal deployment.
+// shortcut: DNS is checked before the request, so a rebinding answer after the check is
+// not covered; closing that needs the connection pinned to the checked address.
+export async function assertPublicDestination(value, { allowPrivateNetwork = false } = {}) {
+  const url = parseHttpUrl(value);
+  if (url.username || url.password) throw errorWithCode('UNSAFE_DESTINATION', 'destination must not embed credentials');
+  if (allowPrivateNetwork) return url;
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  if (isLocalHostname(url.hostname)) throw errorWithCode('UNSAFE_DESTINATION', `destination is not public: ${url.hostname}`);
+  const addresses = isIP(host) ? [host] : (await lookup(host, { all: true }).catch(() => [])).map((entry) => entry.address);
+  if (addresses.some(isPrivateAddress)) throw errorWithCode('UNSAFE_DESTINATION', `destination resolves to a private address: ${url.hostname}`);
   return url;
 }
 
 export function canonicalizeUrl(value) {
-  const url = requireHttpUrl(value);
+  const url = parseHttpUrl(value);
   url.hash = '';
   for (const key of [...url.searchParams.keys()]) {
     if (key.toLowerCase().startsWith('utm_') || TRACKING_PARAMS.has(key.toLowerCase())) url.searchParams.delete(key);
@@ -23,7 +78,7 @@ export function canonicalizeUrl(value) {
 }
 
 export function classifySource(value) {
-  const host = requireHttpUrl(value).hostname.toLowerCase();
+  const host = parseHttpUrl(value).hostname.toLowerCase();
   if (host === 'github.com' || host.endsWith('.github.com') || host === 'raw.githubusercontent.com') return 'github';
   if (host.startsWith('docs.') || host.includes('developer') || host.includes('readthedocs')) return 'documentation';
   return 'web';
@@ -115,14 +170,27 @@ async function readBody(response, maxBytes) {
   return new TextDecoder().decode(Buffer.concat(chunks));
 }
 
-async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = DEFAULT_MAX_BYTES } = {}) {
+async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = DEFAULT_MAX_BYTES, allowPrivateNetwork = false } = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const response = await fetch(url, { ...init, signal: controller.signal, redirect: 'follow' });
-    const body = await readBody(response, maxBytes);
-    if (!response.ok) throw new Error(`HTTP ${response.status} from ${url}`);
-    return { response, body };
+    let current = String(url);
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      await assertPublicDestination(current, { allowPrivateNetwork });
+      const response = await fetch(current, { ...init, signal: controller.signal, redirect: 'manual' });
+      if (REDIRECT_STATUSES.has(response.status)) {
+        const location = response.headers.get('location');
+        await response.body?.cancel();
+        if (!location) throw new Error(`HTTP ${response.status} without a location from ${safeOrigin(current)}`);
+        current = new URL(location, current).toString();
+        continue;
+      }
+      const body = await readBody(response, maxBytes);
+      if (GATED_STATUSES.has(response.status)) throw errorWithCode('GATED_DESTINATION', `HTTP ${response.status}: destination requires authorization`);
+      if (!response.ok) throw new Error(`HTTP ${response.status} from ${safeOrigin(current)}`);
+      return { response, body };
+    }
+    throw new Error(`too many redirects (more than ${MAX_REDIRECTS}) from ${safeOrigin(url)}`);
   } finally {
     clearTimeout(timer);
   }
@@ -165,7 +233,7 @@ async function fetchCrawl4ai(url, options) {
     method: 'POST',
     headers: { authorization: `Bearer ${options.crawl4aiToken}`, 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify({ urls: [url] }),
-  }, options);
+  }, { ...options, allowPrivateNetwork: true });
   const payload = JSON.parse(body);
   const extracted = crawlPayload(payload, url);
   return providerRecord({ ...extracted, provider: 'crawl4ai', retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
@@ -177,7 +245,7 @@ async function fetchPlaywright(url, options) {
     method: 'POST',
     headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify({ url }),
-  }, options);
+  }, { ...options, allowPrivateNetwork: true });
   const payload = JSON.parse(body);
   return providerRecord({ url: payload.url || url, provider: 'playwright', title: payload.title || '', text: payload.text || '', retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
 }
@@ -191,19 +259,23 @@ export async function fetchResearch(url, overrides = {}) {
     crawl4aiToken: overrides.crawl4aiToken ?? process.env.CRAWL4AI_API_TOKEN ?? '',
     playwrightUrl: overrides.playwrightUrl ?? process.env.PLAYWRIGHT_URL ?? '',
     enablePlaywright: overrides.enablePlaywright ?? process.env.RESEARCH_ENABLE_PLAYWRIGHT === '1',
+    allowPrivateNetwork: overrides.allowPrivateNetwork ?? process.env.RESEARCH_ALLOW_PRIVATE_NETWORK === '1',
   };
+  await assertPublicDestination(url, { allowPrivateNetwork: options.allowPrivateNetwork });
   const attempts = [];
+  let stopped = null;
   for (const [provider, fn] of [['http', fetchHttp], ['crawl4ai', fetchCrawl4ai], ['playwright', fetchPlaywright]]) {
     try {
       const record = await fn(url, options);
       if (!record.text) throw new Error(`${provider} returned no text`);
       return { record, attempts };
     } catch (error) {
-      attempts.push({ provider, error: String(error.message || error) });
+      attempts.push({ provider, code: error.code || 'PROVIDER_FAILED', error: String(error.message || error) });
+      if (STOP_CODES.has(error.code)) { stopped = error; break; }
     }
   }
-  const error = new Error(`provider_unavailable: ${url}`);
-  error.code = 'PROVIDER_UNAVAILABLE';
+  const error = new Error(stopped ? `${stopped.code === 'GATED_DESTINATION' ? 'gated_destination' : 'unsafe_destination'}: ${safeOrigin(url)}` : `provider_unavailable: ${safeOrigin(url)}`);
+  error.code = stopped?.code || 'PROVIDER_UNAVAILABLE';
   error.attempts = attempts;
   throw error;
 }
@@ -219,15 +291,21 @@ export async function collect(urls, options = {}) {
   return { records: bounded.records, failures, truncated: bounded.truncated, omitted: bounded.omitted };
 }
 
+function boundedInt(value, flag) {
+  const number = Number(value);
+  if (!Number.isSafeInteger(number) || number < 0) throw new Error(`${flag} expects a non-negative integer`);
+  return number;
+}
+
 function parseArgs(argv) {
   const urls = [];
   const options = { json: false };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--url') urls.push(argv[++i]);
-    else if (arg === '--max-results') options.maxResults = Number(argv[++i]);
-    else if (arg === '--max-chars') options.maxChars = Number(argv[++i]);
-    else if (arg === '--max-age-days') options.maxAgeDays = Number(argv[++i]);
+    else if (arg === '--max-results') options.maxResults = boundedInt(argv[++i], '--max-results');
+    else if (arg === '--max-chars') options.maxChars = boundedInt(argv[++i], '--max-chars');
+    else if (arg === '--max-age-days') options.maxAgeDays = boundedInt(argv[++i], '--max-age-days');
     else if (arg === '--json') options.json = true;
     else if (arg === '--help') options.help = true;
     else throw new Error(`unknown option: ${arg}`);
@@ -236,7 +314,7 @@ function parseArgs(argv) {
   return { urls, options };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const { urls, options } = parseArgs(process.argv.slice(2));
     if (options.help) { console.log('Usage: node skills/pi-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]'); process.exit(0); }
@@ -244,12 +322,14 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     if (options.json) console.log(JSON.stringify(result, null, 2));
     else for (const record of result.records) console.log(`[${record.provider}] ${record.title}\n${record.citation.url}\n${record.text}\n`);
     if (!result.records.length && result.failures.length) {
-      if (!options.json) console.error(JSON.stringify({ error: 'provider_unavailable', failures: result.failures }, null, 2));
-      else console.error(JSON.stringify({ error: 'provider_unavailable', failures: result.failures }));
+      const error = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination' }[result.failures[0].code] || 'provider_unavailable';
+      if (!options.json) console.error(JSON.stringify({ error, failures: result.failures }, null, 2));
+      else console.error(JSON.stringify({ error, failures: result.failures }));
       process.exitCode = 1;
     }
   } catch (error) {
-    const output = { error: error.code === 'PROVIDER_UNAVAILABLE' ? 'provider_unavailable' : 'invalid_request', message: error.message };
+    const named = { PROVIDER_UNAVAILABLE: 'provider_unavailable', GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', INVALID_DESTINATION: 'invalid_request' };
+    const output = { error: named[error.code] || 'invalid_request', message: error.message };
     if (error.attempts) output.attempts = error.attempts;
     console.error(JSON.stringify(output));
     process.exitCode = 1;
