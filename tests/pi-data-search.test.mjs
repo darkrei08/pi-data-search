@@ -159,6 +159,10 @@ test('validated addresses are pinned across the http request and same-origin red
     lookups = 0;
     await fetchResearch(`http://pinned.invalid:${port}/redir`, { allowPrivateNetwork: true, lookupImpl: countingLookup, crawl4aiUrl: '' });
     assert.equal(lookups, 1);
+    lookups = 0;
+    const batch = await collect([`http://pinned.invalid:${port}/page`, `http://pinned.invalid:${port}/page`, `http://pinned.invalid:${port}/redir`], { allowPrivateNetwork: true, lookupImpl: countingLookup, crawl4aiUrl: '' });
+    assert.equal(batch.records.length, 1);
+    assert.equal(lookups, 1);
   } finally {
     await close(target.server);
   }
