@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 const run = promisify(execFile);
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'skills', 'pi-data-search', 'bin', 'search.mjs');
 const env = { ...process.env, DONSETCH_ENDPOINT: 'http://127.0.0.1:9/mcp' };
+delete env.RESEARCH_ALLOW_HOSTED_KEYLESS; // deterministic default policy
 
 test('status is passive and machine-readable', async () => {
   const { stdout } = await run(process.execPath, [bin, 'status', '--json'], { env });

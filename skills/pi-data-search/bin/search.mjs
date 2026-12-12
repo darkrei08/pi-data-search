@@ -992,14 +992,18 @@ function parseArgs(argv) {
   return { urls, options };
 }
 
+function safeRedact(url) {
+  try { return redactUrl(url); } catch { return '<invalid-endpoint>'; }
+}
+
 function providerRows(options) {
-  const policy = { allowHostedKeyless: options.allowHostedKeyless === true };
+  const policy = { allowHostedKeyless: options.allowHostedKeyless === true || process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === '1' };
   return PROVIDER_REGISTRY.map((provider) => ({
     id: provider.id,
     hosting: provider.hosting,
     paid: provider.paid,
     hostedKeylessBackends: Boolean(provider.hostedKeylessBackends),
-    endpoint: redactUrl(provider.endpointOf({})),
+    endpoint: safeRedact(provider.endpointOf({})),
     ...providerStatus(policy, {}, provider),
   }));
 }
@@ -1016,14 +1020,29 @@ async function runDoctor(options) {
     let reachable = false;
     let functional = false;
     try {
-      const response = await fetch(row.endpoint, {
+      const endpoint = PROVIDER_REGISTRY.find((p) => p.id === row.id)?.endpointOf({}) ?? row.endpoint;
+      const response = await fetch(endpoint, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
         signal: AbortSignal.timeout(5000),
       });
       reachable = true;
-      const text = await response.text();
+      let text = '';
+      if (response.body?.getReader) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let bytes = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+          if (bytes <= 65_536) text += decoder.decode(value, { stream: true });
+          if (bytes > 65_536) { await reader.cancel().catch(() => {}); break; }
+        }
+      } else {
+        text = (await response.text()).slice(0, 65_536);
+      }
       functional = response.status === 200 && text.includes('"tools"');
     } catch { /* bounded probe failed: reachable/functional stay false */ }
     rows.push({ ...row, reachable, functional, probed: true });
@@ -1036,7 +1055,8 @@ function parseCorpus(text) {
   for (const line of text.split('\n')) {
     const match = line.match(/^\|\s*(\d+)\s*\|([^|]+)\|([^|]+)\|/);
     if (!match) continue;
-    const query = match[3].match(/`([^`]+)`/)?.[1] ?? match[3].trim();
+    const spans = [...match[3].matchAll(/`([^`]+)`/g)].map((m) => m[1]).filter((s) => !s.startsWith('-'));
+    const query = spans.sort((a, b) => b.length - a.length)[0] ?? match[3].trim();
     rows.push({ n: Number(match[1]), kind: match[2].trim(), query });
   }
   return rows;
@@ -1057,7 +1077,8 @@ async function runBenchmark(options) {
     try {
       bundle = await searchQuery(row.query, {
         ...options,
-        allowHostedKeyless: unavailable ? false : options.allowHostedKeyless,
+        // Pinning via policy: the env opt-in must not re-enable hosted keyless for the unavailable row.
+        ...(unavailable ? { policy: { allowHostedKeyless: false } } : {}),
         deadlineMs: cancellation ? 50 : options.deadlineMs,
       });
     } catch (error) { thrown = error; }
@@ -1066,8 +1087,8 @@ async function runBenchmark(options) {
     const code = bundle?.code ?? thrown?.code ?? null;
     const records = bundle?.records?.length ?? 0;
     let success;
-    if (unavailable) success = status === 'failed';
-    else if (cancellation) success = elapsedMs < 5000 && status !== 'complete';
+    if (unavailable) success = status === 'failed' && code === 'NO_SEARCH_PROVIDER';
+    else if (cancellation) success = elapsedMs < 5000 && (code === 'BUDGET_EXHAUSTED' || status === 'cancelled' || status === 'budget_exhausted');
     else success = (status === 'complete' || status === 'partial') && records >= 1;
     results.push({
       n: row.n, kind: row.kind, query: row.query, success,
@@ -1115,7 +1136,7 @@ if (entry && (import.meta.url.toLowerCase() === entry.toLowerCase() || import.me
     if (options.command === 'benchmark') {
       const report = await runBenchmark(options);
       printOperatorResult(report, options, [`[benchmark] ${report.passed}/${report.total} expectations met`, ...report.results.map((r) => `[benchmark] #${r.n} ${r.success ? 'PASS' : 'FAIL'} status=${r.status} code=${r.code ?? 'none'} records=${r.records} elapsedMs=${r.elapsedMs} outputBytes=${r.outputBytes}`)]);
-      process.exit(report.passed === report.total ? 0 : 1);
+      process.exit(report.total > 0 && report.passed === report.total ? 0 : 1);
     }
     const result = options.query !== undefined ? await searchQuery(options.query, options) : await collect(urls, options);
     if (options.json) console.log(JSON.stringify(result, null, 2));
