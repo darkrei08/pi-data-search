@@ -25,5 +25,8 @@ jobs:
       - run: npm install --ignore-scripts
       - run: node --check skills/pi-data-search/bin/search.mjs
       - run: node --check skills/pi-data-search/bin/budget.mjs
+      - run: node --check skills/pi-data-search/bin/discovery.mjs
+      - run: node --check skills/pi-data-search/bin/security.mjs
+      - run: node --experimental-strip-types --check extensions/research.ts
       - run: npm test
       - run: npm pack --dry-run

@@ -5,7 +5,14 @@
   "type": "module",
   "license": "Apache-2.0",
   "author": "darkrei08",
-  "files": ["README.md", "docs", "skills", "tests", "package.json"],
+  "files": ["README.md", "docs", "skills", "extensions", "tests", "package.json"],
+  "pi": {
+    "extensions": ["./extensions/research.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  },
   "bin": {
     "pi-data-search": "./skills/pi-data-search/bin/search.mjs"
   },
