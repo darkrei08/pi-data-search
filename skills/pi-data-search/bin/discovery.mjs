@@ -6,6 +6,28 @@
 // "self-hosted" and "keyless" do not mean "local-only". The policy below keeps
 // those dimensions explicit instead of conflating them.
 import { createBudget } from './budget.mjs';
+import { redactText } from './security.mjs';
+
+const MAX_DISCOVERY_BYTES = 2_000_000;
+
+async function readCappedText(response) {
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const text = await response.text();
+    if (Buffer.byteLength(text, 'utf8') > MAX_DISCOVERY_BYTES) throw errorWithCode('BAD_RESPONSE', 'discovery provider response exceeds the size limit');
+    return text;
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > MAX_DISCOVERY_BYTES) { await reader.cancel().catch(() => {}); throw errorWithCode('BAD_RESPONSE', 'discovery provider response exceeds the size limit'); }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
 
 export const DEFAULT_POLICY = {
   allowPaidProviders: false,
@@ -83,7 +105,7 @@ async function callDonsetchSearch(query, { endpoint, timeoutMs, signal, fetchImp
     });
     if (response.status === 429) throw errorWithCode('RATE_LIMITED', 'discovery provider rate limited the request');
     if (!response.ok) throw errorWithCode('PROVIDER_UNAVAILABLE', `discovery provider answered HTTP ${response.status}`);
-    const raw = await response.text();
+    const raw = await readCappedText(response);
     if ((response.headers.get('content-type') ?? '').includes('text/event-stream')) {
       const dataLines = raw.split('\n').filter((line) => line.startsWith('data:')).map((line) => line.slice(5).trim()).filter(Boolean);
       for (const data of [...dataLines].reverse()) { try { return JSON.parse(data); } catch { /* keep looking */ } }
@@ -108,14 +130,15 @@ export async function discoverDonsetch(query, options = {}) {
   const failed = (code, error) => {
     attempts.push({ provider: provider.id, code, error });
     const status = code === 'CANCELLED' ? 'cancelled' : code === 'BUDGET_EXHAUSTED' ? 'budget_exhausted' : 'failed';
-    return { provider: provider.id, status, code, candidates: [], dropped: 0, backends: [], attempts };
+    return { provider: provider.id, status, code, candidates: [], dropped: 0, offered: 0, backends: [], attempts };
   };
   const trimmed = typeof query === 'string' ? query.trim() : '';
   if (!trimmed) return failed('BAD_INPUT', 'discovery requires a non-empty query');
   if (budget.cancelled()) return failed('CANCELLED', 'research cancelled');
   if (budget.exhausted()) return failed('BUDGET_EXHAUSTED', 'research budget exhausted');
   const remaining = budget.remainingMs();
-  const timeoutMs = Math.max(1, Math.min(30_000, Number.isFinite(remaining) ? remaining : 30_000));
+  const requested = Number.isFinite(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : 30_000;
+  const timeoutMs = Math.max(1, Math.min(requested, Number.isFinite(remaining) ? remaining : requested));
   let payload;
   try {
     payload = await callDonsetchSearch(trimmed, {
@@ -143,7 +166,14 @@ export async function discoverDonsetch(query, options = {}) {
     const cut = head.lastIndexOf(' : ');
     titlesByRank.set(Number(match[1]), cut > 0 ? head.slice(0, cut).trim() : head.trim());
   }
-  const ranked = meta.results.filter((item) => item && typeof item.url === 'string');
+  const limit = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates >= 0 ? Math.min(options.maxCandidates, 20) : 10;
+  const rankedAll = meta.results.filter((item) => item && typeof item.url === 'string');
+  const offered = rankedAll.length;
+  const ranked = rankedAll
+    .map((item, index) => ({ item, index, rank: typeof item.rank === 'number' ? item.rank : Number.MAX_SAFE_INTEGER }))
+    .sort((a, b) => a.rank - b.rank || a.index - b.index)
+    .slice(0, limit)
+    .map((entry) => entry.item);
   const candidates = [];
   let dropped = 0;
   for (const item of ranked) {
@@ -151,7 +181,7 @@ export async function discoverDonsetch(query, options = {}) {
     if (!url) { dropped += 1; continue; }
     candidates.push({
       url,
-      title: titlesByRank.get(item.rank) ?? '',
+      title: redactText(titlesByRank.get(item.rank) ?? ''),
       rank: typeof item.rank === 'number' ? item.rank : 0,
       sourceType: typeof item.source_type === 'string' ? item.source_type : null,
       provider: provider.id,
@@ -162,7 +192,7 @@ export async function discoverDonsetch(query, options = {}) {
     .filter((source) => source && typeof source.id === 'string')
     .map((source) => ({ id: source.id, status: typeof source.status === 'string' ? source.status : null }));
   attempts.push({ provider: provider.id, code: 'OK', error: null });
-  return { provider: provider.id, status: 'complete', code: null, candidates, dropped, backends, attempts };
+  return { provider: provider.id, status: 'complete', code: null, candidates, dropped, offered, backends, attempts };
 }
 
 export async function discover(query, options = {}) {
@@ -174,6 +204,7 @@ export async function discover(query, options = {}) {
       code: 'NO_SEARCH_PROVIDER',
       candidates: [],
       dropped: 0,
+      offered: 0,
       backends: [],
       attempts: [{ provider: 'registry', code: 'NO_SEARCH_PROVIDER', error: 'no discovery provider is available under the current policy' }],
     };

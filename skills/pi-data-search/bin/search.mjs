@@ -9,14 +9,15 @@ import { isIP } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { createBudget, serializedBytes } from './budget.mjs';
 import { discover } from './discovery.mjs';
+import { redactUrl, redactText } from './security.mjs';
+
+export { redactUrl, redactText };
 
 const DEFAULT_MAX_BYTES = 2_000_000;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DNS_TIMEOUT_MS = 2_000;
 const MAX_REDIRECTS = 5;
 const TRACKING_PARAMS = new Set(['fbclid', 'gclid', 'ref', 'referrer']);
-// Values of these query parameters are masked in citations; the parameter name stays visible.
-const SENSITIVE_PARAMS = new Set(['access_token', 'token', 'api_key', 'apikey', 'api-key', 'api_token', 'x-api-key', 'key', 'access-key', 'access_key', 'secret', 'client_secret', 'password', 'passwd', 'auth', 'authorization', 'session', 'sessionid', 'sig', 'signature', 'id_token', 'refresh_token', 'code', 'auth_code', 'access_code', 'session_token']);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 // A gated destination is an access decision, not a provider outage: escalate no further.
 export const GATED_STATUSES = new Set([401, 403, 407, 429]);
@@ -198,32 +199,8 @@ export function canonicalizeUrl(value) {
   return url.toString();
 }
 
-export function redactUrl(value) {
-  const url = new URL(value);
-  url.username = '';
-  url.password = '';
-  for (const key of [...new Set(url.searchParams.keys())]) {
-    const lower = key.toLowerCase();
-    const signed = lower.endsWith('signature') || lower.endsWith('-token') || lower.endsWith('_token') || lower.includes('credential');
-    if (!SENSITIVE_PARAMS.has(lower) && !signed) continue;
-    const count = url.searchParams.getAll(key).length;
-    url.searchParams.delete(key);
-    for (let index = 0; index < count; index++) url.searchParams.append(key, '<redacted>');
-  }
-  return url.toString();
-}
 
 // Provider titles are free text: mask credential parameters in any URL they embed.
-function redactText(value) {
-  const urlsMasked = value.replace(/https?:\/\/[^\s"'<>]+/gi, (candidate) => { try { return redactUrl(candidate); } catch { return candidate.replace(/:\/\/[^/\s"'<>]*@/, '://'); } });
-  return urlsMasked
-    .replace(/("(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|refresh_token|id_token|client[_-]?secret|secret|password|passwd)"\s*:\s*")[^"]*(")/gi, '$1<redacted>$2')
-    .replace(/((?:authorization)\s*:\s*(?:bearer|basic)\s+)\S+/gi, '$1<redacted>')
-    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+={0,2}/g, '$1 <redacted>')
-    .replace(/((?:api[_-]?key|access[_-]?token|auth[_-]?token|token|client[_-]?secret|secret|password|passwd|pwd)\s*[:=]\s*)[^\s"'<>]+/gi, '$1<redacted>')
-    .replace(/(%3F|%26)([A-Za-z0-9_-]+%3D)[^&\s"'<>%]+/gi, (match, prefix, name) => { let key; try { key = decodeURIComponent(name.slice(0, -3)).toLowerCase(); } catch { return match; } return SENSITIVE_PARAMS.has(key) ? `${prefix}${name}<redacted>` : match; })
-    .replace(/([?&][A-Za-z0-9_-]*=)[^&\s"'<>]+/g, (match, prefix) => SENSITIVE_PARAMS.has(prefix.slice(1, -1).toLowerCase()) ? `${prefix}<redacted>` : match);
-}
 
 export function classifySource(value) {
   const host = parseHttpUrl(value).hostname.toLowerCase();
@@ -935,14 +912,15 @@ export async function collect(urls, options = {}) {
 // same budget object (shared deadline/signal). Candidates are not evidence.
 export async function searchQuery(query, options = {}) {
   const budget = createBudget(options);
-  const maxCandidates = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates > 0 ? Math.min(options.maxCandidates, 20) : 10;
+  const maxCandidates = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates >= 0 ? Math.min(options.maxCandidates, 20) : 10;
   const maxChars = Math.max(0, Number(options.maxChars ?? 12_000) || 0);
   const policy = options.policy ?? (options.allowHostedKeyless === true || process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === '1' ? { allowHostedKeyless: true } : {});
   const found = await discover(query, { ...options, budget, maxCandidates, policy });
   const candidates = found.candidates.slice(0, maxCandidates);
   // Published candidates are redacted like record URLs; retrieval uses the originals.
   const published = candidates.map((candidate) => ({ ...candidate, url: redactUrl(candidate.url) }));
-  const discovery = { provider: found.provider, status: found.status, code: found.code, attempts: found.attempts, backends: found.backends, dropped: found.dropped, omittedCandidates: 0, candidates: published };
+  const omittedCandidates = Math.max(0, (found.offered ?? candidates.length) - candidates.length);
+  const discovery = { provider: found.provider, status: found.status, code: found.code, attempts: found.attempts, backends: found.backends, dropped: found.dropped, omittedCandidates, candidates: published };
   // The byte budget covers the whole emitted object, discovery included.
   const fitDiscovery = (result) => {
     while (serializedBytes(result) > maxChars) {
@@ -957,7 +935,7 @@ export async function searchQuery(query, options = {}) {
   if (!candidates.length) {
     const status = found.status === 'cancelled' || found.status === 'budget_exhausted' ? found.status : 'failed';
     return fitDiscovery({
-      records: [], failures: [], truncated: found.dropped > 0, omitted: 0, omittedRecords: 0, omittedFailures: 0,
+      records: [], failures: [], truncated: found.dropped > 0 || omittedCandidates > 0, omitted: 0, omittedRecords: 0, omittedFailures: 0,
       skipped: 0, status, code: found.code || 'NO_SEARCH_PROVIDER', discovery,
     });
   }

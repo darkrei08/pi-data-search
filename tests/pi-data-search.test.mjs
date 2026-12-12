@@ -1332,3 +1332,54 @@ test('discover accepts SSE responses, rejects malformed content, strips fragment
     assert.equal(bad.code, 'BAD_RESPONSE');
   } finally { await close(malformed.server); }
 });
+
+test('discover honors caller timeoutMs, caps response size, redacts candidate titles', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const policy = { allowHostedKeyless: true };
+  const slow = await listen((req, res) => {
+    setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); }, 400);
+  });
+  try {
+    const started = Date.now();
+    const timedOut = await discover('q', { endpoint: `${slow.url}/mcp`, policy, timeoutMs: 60 });
+    assert.equal(timedOut.status, 'failed');
+    assert.equal(timedOut.code, 'TIMEOUT');
+    assert.ok(Date.now() - started < 300, `elapsed ${Date.now() - started}ms`);
+  } finally { await close(slow.server); }
+  const big = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'x'.repeat(2_100_000) }] } }));
+  });
+  try {
+    const oversized = await discover('q', { endpoint: `${big.url}/mcp`, policy });
+    assert.equal(oversized.status, 'failed');
+    assert.equal(oversized.code, 'BAD_RESPONSE');
+  } finally { await close(big.server); }
+  const titled = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    const meta = { ok: true, results: [{ rank: 1, url: 'https://example.test/a', source_type: 'x', handle: 'H1' }], sources: [] };
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: `[meta] ${JSON.stringify(meta)}\n1. H1 · leaked token=synthetictok99 here : example · 1 indexes` }] } }));
+  });
+  try {
+    const found = await discover('q', { endpoint: `${titled.url}/mcp`, policy });
+    assert.equal(found.status, 'complete');
+    assert.ok(!found.candidates[0].title.includes('synthetictok99'), `title leaked: ${found.candidates[0].title}`);
+  } finally { await close(titled.server); }
+});
+
+test('searchQuery accounts candidates omitted by maxCandidates', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const articles = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Found</title></head><body><p>Documentation prose long enough to be extracted as article evidence for the query pipeline test fixture purpose.</p></body></html>');
+  });
+  const discovery = await discoveryFixture([
+    { rank: 1, url: `${articles.url}/one`, source_type: 'community', handle: 'H1' },
+    { rank: 2, url: `${articles.url}/two`, source_type: 'community', handle: 'H2' },
+  ]);
+  try {
+    const result = await searchQuery('some query', { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', allowHostedKeyless: true, endpoint: `${discovery.url}/mcp`, maxChars: 12000, maxCandidates: 1 });
+    assert.equal(result.discovery.candidates.length, 1);
+    assert.equal(result.discovery.omittedCandidates, 1);
+  } finally { await discovery.close(); await close(articles.server); }
+});
