@@ -1,8 +1,8 @@
 # pi-data-search
 
-Standalone reusable Data Search Pi skill with a zero-dependency Node.js evidence helper.
+Pi Data Search skill with a zero-dependency Node.js evidence helper.
 
-This repository owns the reusable skill, helper, tests, and documentation. The [Data Research Stack](https://github.com/darkrei08/data-research-stack) owns service deployment, provider infrastructure, and stack-specific evidence. This repository does not include stack services, credentials, browser profiles, compose files, or data volumes.
+`pi-data-search` is this project: skill, helper, tests, documentation, and the routing contract in `docs/routing-contract.md` live here. It does not include credentials, browser profiles, compose files, or data volumes; provider deployments run under operator configuration.
 
 ## Architecture
 

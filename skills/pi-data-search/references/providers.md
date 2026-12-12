@@ -1,6 +1,6 @@
 # Provider contract
 
-This file records the provider routes the skill is allowed to use. The route evidence was verified against `data-research-stack@346faba` on 2026-10-27. That repository owns service deployment; this standalone repository owns only the reusable skill and helper.
+This file records the provider routes the skill is allowed to use. `pi-data-search` owns the skill, helper, and this contract; provider deployments run under operator configuration.
 
 ## Deterministic route matrix
 
@@ -9,8 +9,8 @@ Select one owner from this table based on the declared research need. The final 
 | Provider | Route owner and verified surface | Choose only for | Auth boundary | Bounded output | Helper mode |
 | --- | --- | --- | --- | --- | --- |
 | HTTP | `search.mjs` requests the selected `http(s)` URL | Known public static pages and standard HTTP APIs | No credential is added; the URL must be HTTP(S) | 2,000,000-byte response cap, 10s default timeout, `--max-results`, and `--max-chars` | automatic: first |
-| Firecrawl | Pi's configured Firecrawl MCP bridge, normally `http://127.0.0.1:3010/mcp` | Search, site crawl, scrape, parse, or Markdown when live MCP tools advertise that capability | Inspect live MCP `tools/list`; never guess a REST route or put credentials in prompts | Apply the output contract and `--max-results`/`--max-chars` at synthesis | explicit only |
-| Crawl4AI | `search.mjs` posts to `${CRAWL4AI_URL}`; stack default `http://127.0.0.1:11235/crawl`; health `GET /health` | JavaScript-capable crawl and structured extraction after the HTTP attempt | Bearer token from `CRAWL4AI_API_TOKEN`; never print it; payload is `{ "urls": [...] }` | Same helper response and context bounds | automatic: second |
+| Firecrawl | Pi's configured Firecrawl MCP bridge, normally `http://127.0.0.1:3010/mcp` | Search, site crawl, scrape, parse, or Markdown when live MCP tools advertise that capability | Inspect live MCP `tools/list`; never guess a REST route or put credentials in prompts | Bound output at synthesis (`maxResults` default 20, `maxChars` default 12000); `--max-results`/`--max-chars` are helper CLI flags only, not Firecrawl controls | explicit only |
+| Crawl4AI | `search.mjs` posts to `${CRAWL4AI_URL}`; operator default `http://127.0.0.1:11235/crawl`; health `GET /health` | JavaScript-capable crawl and structured extraction after the HTTP attempt | Bearer token from `CRAWL4AI_API_TOKEN`; never print it; payload is `{ "urls": [...] }` | Same helper response and context bounds | automatic: second |
 | Lightpanda | Existing CDP adapter reads `GET http://127.0.0.1:9222/json/version` by default | Lightweight JavaScript rendering when a CDP adapter is appropriate | CDP is an integration boundary; do not hand-roll the protocol | The adapter must return bounded text and citations | explicit only |
 | BrowserOS | BrowserOS neo viewer `http://127.0.0.1:6080/` and MCP `http://127.0.0.1:9010` by default | Interactive, authenticated, or stateful user sessions | Dedicated profile plus explicit human authorization; never assume login | Extract only bounded, cited evidence from the authorized session | explicit only |
 | Playwright | `search.mjs` posts `{ "url": "https://..." }` to `${PLAYWRIGHT_URL}`; health `GET /health` | Remaining browser compatibility that needs a full browser after earlier helper routes | Requires `RESEARCH_ENABLE_PLAYWRIGHT=1` and `PLAYWRIGHT_URL`; HTTP(S) only | Same helper response and context bounds | automatic: final (opt-in) |
@@ -29,12 +29,11 @@ Residual boundary: when Crawl4AI, Playwright or another provider fetches the tar
 
 - HTTP: a 2xx body is classified before it becomes evidence. Empty bodies, binary documents (content type or magic bytes), JavaScript shells and JSON error envelopes are not evidence; a login wall or challenge page is a gate and stops the chain. A short page with readable text is accepted: length alone never rejects content.
 - Crawl4AI: `results[]` entries must be successful and belong to the requested URL; `markdown` may be a string or the `/crawl` object (`raw_markdown`, `fit_markdown`, ...), which is normalized to text instead of `[object Object]`. Empty or mismatched results are rejected. URL matching is exact after canonicalization (fragment, tracking parameters and userinfo removed): a result for a post-redirect URL or one carrying extra non-tracking parameters is reported as `URL_MISMATCH` instead of being guessed.
-- The standalone helper does not call Crawl4AI `/md` and has no DonSeTch adapter; the stack owns those contracts and the shared routing contract is T06.
+- The standalone helper does not call Crawl4AI `/md` and has no DonSeTch adapter; the companion deployment owns those contracts and the shared routing contract is T06.
 
 ## Evidence sources
 
-- Canonical service owner: https://github.com/darkrei08/data-research-stack
-- Pinned route evidence: `data-research-stack@346faba`.
+- Project owner: https://github.com/darkrei08/pi-data-search
 - Crawl4AI self-hosting/API: https://docs.crawl4ai.com/core/self-hosting/
 - Firecrawl MCP: https://docs.firecrawl.dev/mcp-server
 - Playwright Docker: https://playwright.dev/docs/docker
