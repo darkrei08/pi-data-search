@@ -37,6 +37,15 @@ node skills/pi-data-search/bin/search.mjs \
   --max-results 10 --max-chars 12000 --json
 ```
 
+Equivalent subcommand forms (same engine, same output): `read <url>` for `--url`, and `search <query>` for `--query`:
+
+```bash
+node skills/pi-data-search/bin/search.mjs search "pi-data-search github" --allow-hosted-keyless --json
+node skills/pi-data-search/bin/search.mjs read https://example.com --json
+```
+
+Discovery (DonSeTch, companion stack) is blocked by default; `--allow-hosted-keyless` or `RESEARCH_ALLOW_HOSTED_KEYLESS=1` opts in explicitly. Without it, `--query`/`search` returns `status: failed` with `code: NO_SEARCH_PROVIDER`. The overall runtime deadline defaults to 120 s (`--deadline-ms`).
+
 The helper returns `records`, `failures`, `truncated`, and `omitted`. Each record includes a canonical citation URL, title, provider, source type, retrieval time, freshness status, and bounded text.
 
 For a known public URL, the helper attempts direct HTTP first. Configure the optional service fallbacks only when their endpoints are available:
