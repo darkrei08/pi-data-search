@@ -466,7 +466,7 @@ function transportError(error) {
 
 // node:http(s) with the validated addresses pinned in `lookup`: the URL hostname still supplies
 // the Host header and TLS SNI, and certificates are still validated against it.
-function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
+function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal, onBytes }) {
   return new Promise((resolve, reject) => {
     if (timeoutMs <= 0) { reject(errorWithCode('TIMEOUT', 'request timed out')); return; }
     const client = url.protocol === 'https:' ? https : http;
@@ -496,6 +496,7 @@ function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
       res.on('data', (chunk) => {
         size += chunk.length;
         if (size > maxBytes) {
+          onBytes?.(size);
           res.destroy();
           // A binary document over the size limit is unsupported, not a provider outage.
           const headParts = [];
@@ -524,7 +525,7 @@ function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
   });
 }
 
-async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = DEFAULT_MAX_BYTES, allowPrivateNetwork = false, lookupImpl = dnsLookup, pinnedAddresses, signal, deadlineAt } = {}) {
+async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = DEFAULT_MAX_BYTES, allowPrivateNetwork = false, lookupImpl = dnsLookup, pinnedAddresses, signal, deadlineAt, onResponseBytes } = {}) {
   if (signal?.aborted) throw errorWithCode('CANCELLED', 'research cancelled');
   if (deadlineAt !== null && deadlineAt !== undefined) {
     const remaining = deadlineAt - performance.now();
@@ -553,7 +554,7 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
         addresses = await resolveDestination(current, { allowPrivateNetwork: trusted, lookupImpl, timeoutMs: deadline - Date.now(), signal: controller.signal });
         addressCache.set(current.origin, addresses);
       }
-      const response = await pinnedRequest(current, currentInit, { addresses, timeoutMs: deadline - Date.now(), maxBytes, signal: controller.signal });
+      const response = await pinnedRequest(current, currentInit, { addresses, timeoutMs: deadline - Date.now(), maxBytes, signal: controller.signal, onBytes: onResponseBytes });
       if (GATED_STATUSES.has(response.status)) throw errorWithCode('GATED_DESTINATION', `HTTP ${response.status}: destination requires authorization`);
       if (REDIRECT_STATUSES.has(response.status)) {
         const location = response.headers.get('location');
@@ -578,6 +579,7 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
         continue;
       }
       if (response.status < 200 || response.status >= 300) throw errorWithCode('HTTP_ERROR', `HTTP ${response.status} from ${safeOrigin(current)}`);
+      if (onResponseBytes?.(Buffer.byteLength(response.body ?? '', 'utf8')) === false) throw errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted');
       return { response, body: response.body };
     }
     throw errorWithCode('TOO_MANY_REDIRECTS', `too many redirects (more than ${MAX_REDIRECTS}) from ${safeOrigin(url)}`);
@@ -746,6 +748,8 @@ export async function fetchResearch(url, overrides = {}) {
     signal: overrides.signal ?? null,
     deadlineAt: overrides.deadlineAt ?? null,
     maxAttemptsRemaining: overrides.maxAttemptsRemaining,
+    onResponseBytes: overrides.budget ? (count) => { overrides.budget.recordResponseBytes(count); return overrides.budget.responseBytes < overrides.budget.maxResponseBytes; } : overrides.onResponseBytes,
+    budget: overrides.budget ?? null,
   };
   if (options.signal?.aborted) {
     const error = errorWithCode('CANCELLED', 'research cancelled');
@@ -786,6 +790,7 @@ export async function fetchResearch(url, overrides = {}) {
     if (typeof options.maxAttemptsRemaining === 'number' && attemptsStarted >= options.maxAttemptsRemaining) break;
     if (options.signal?.aborted) { const error = errorWithCode('CANCELLED', 'research cancelled'); attempts.push({ provider, code: 'CANCELLED', error: safeFailureDescription(error) }); stopped = error; break; }
     if (options.deadlineAt !== null && performance.now() >= options.deadlineAt) { const error = errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted'); attempts.push({ provider, code: 'BUDGET_EXHAUSTED', error: safeFailureDescription(error) }); stopped = error; break; }
+    if (options.budget?.exhausted()) { const error = errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted'); attempts.push({ provider, code: 'BUDGET_EXHAUSTED', error: safeFailureDescription(error) }); stopped = error; break; }
     attemptsStarted += 1;
     try {
       const baseOptions = provider === 'http' ? httpOptions : options;
@@ -796,7 +801,7 @@ export async function fetchResearch(url, overrides = {}) {
       assertNotGate(record.text, record.title);
       return { record, attempts };
     } catch (error) {
-      const budgetCode = options.signal?.aborted ? 'CANCELLED' : (options.deadlineAt !== null && options.deadlineAt - performance.now() <= 5 ? 'BUDGET_EXHAUSTED' : null);
+      const budgetCode = error.code === 'BUDGET_EXHAUSTED' ? 'BUDGET_EXHAUSTED' : options.signal?.aborted ? 'CANCELLED' : (options.deadlineAt !== null && options.deadlineAt - performance.now() <= 5 ? 'BUDGET_EXHAUSTED' : null);
       const effective = budgetCode ? errorWithCode(budgetCode, budgetCode === 'CANCELLED' ? 'research cancelled' : 'research budget exhausted') : error;
       attempts.push({ provider, code: effective.code || 'PROVIDER_FAILED', error: safeFailureDescription(effective) });
       if (budgetCode) { stopped = effective; break; }
@@ -841,13 +846,13 @@ function safeFailureDescription(error) {
 }
 
 export async function collect(urls, options = {}) {
-  const budget = createBudget(options);
-  const maxAttempts = Number.isSafeInteger(options.maxAttempts) && options.maxAttempts >= 0 ? options.maxAttempts : Infinity;
+  const budget = options.budget ?? createBudget(options);
+  const maxAttempts = budget.maxAttempts;
   const maxUrls = Number.isSafeInteger(options.maxUrls) && options.maxUrls >= 0 ? options.maxUrls : urls.length;
   const records = [];
   const failures = [];
   const pinnedAddressCache = new Map();
-  let attemptsUsed = 0;
+  let attemptsUsed = budget.attemptsUsed;
   let processed = 0;
   let stopReason = null;
   for (const url of urls) {
@@ -855,13 +860,15 @@ export async function collect(urls, options = {}) {
     if (processed >= maxUrls || attemptsUsed >= maxAttempts || budget.exhausted()) { stopReason = 'budget_exhausted'; break; }
     processed += 1;
     try {
-      const { record, attempts } = await fetchResearch(url, { ...options, pinnedAddressCache, deadlineAt: budget.deadlineAt, signal: budget.signal, maxAttemptsRemaining: maxAttempts - attemptsUsed });
+      const { record, attempts } = await fetchResearch(url, { ...options, budget, pinnedAddressCache, deadlineAt: budget.deadlineAt, signal: budget.signal, maxAttemptsRemaining: maxAttempts - attemptsUsed });
       // attempts[] holds only failed attempts; the answering provider counts too.
       attemptsUsed += attempts.length + 1;
+      budget.attemptsUsed = attemptsUsed;
       // A later provider answering does not erase the failed attempts before it.
       records.push({ ...record, attempts });
     } catch (error) {
       attemptsUsed += error.attempts?.length || 0;
+      budget.attemptsUsed = attemptsUsed;
       failures.push({ url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] });
       if (error.code === 'CANCELLED') stopReason = 'cancelled';
       else if (error.code === 'BUDGET_EXHAUSTED' || attemptsUsed >= maxAttempts) stopReason = 'budget_exhausted';
@@ -878,19 +885,32 @@ export async function collect(urls, options = {}) {
   else if (!deduped.length && skipped) status = 'budget_exhausted';
   else if (failures.length || skipped) status = 'partial';
   else status = 'complete';
-  const code = status === 'cancelled' ? 'CANCELLED' : status === 'budget_exhausted' ? 'BUDGET_EXHAUSTED' : status === 'failed' ? (failures[0]?.code || 'PROVIDER_UNAVAILABLE') : null;
+  let code = status === 'cancelled' ? 'CANCELLED' : status === 'budget_exhausted' ? 'BUDGET_EXHAUSTED' : status === 'failed' ? (failures[0]?.code || 'PROVIDER_UNAVAILABLE') : null;
+  if (options.statusOverride) { status = options.statusOverride.status; code = options.statusOverride.code ?? code; }
   const maxChars = Math.max(0, Number(options.maxChars ?? 12_000) || 0);
-  const base = { records: [], failures: [], truncated: false, omitted: 0, omittedRecords: 0, omittedFailures: 0, skipped, status, code };
+  // One authoritative final serialization budget (R07-03): discovery metadata,
+  // when present, is part of the envelope from the start and is trimmed by the
+  // same final loop, with omittedCandidates accounting.
+  const discoverySource = options.discovery ?? null;
+  const minimalDiscovery = discoverySource ? {
+    ...discoverySource,
+    candidates: [],
+    backends: [],
+    attempts: Array.isArray(discoverySource.attempts) ? discoverySource.attempts.slice(0, 1) : [],
+    omittedCandidates: (discoverySource.omittedCandidates ?? 0) + (discoverySource.candidates?.length ?? 0),
+  } : null;
+  const base = { records: [], failures: [], truncated: false, omitted: 0, omittedRecords: 0, omittedFailures: 0, skipped, status, code, ...(minimalDiscovery ? { discovery: minimalDiscovery } : {}) };
   // Soft floor: below the minimal envelope no valid JSON can satisfy the budget; counts stay accurate.
   if (serializedBytes(base) > maxChars) {
-    return { ...base, truncated: deduped.length + failures.length + skipped > 0, omitted: deduped.length + failures.length, omittedRecords: deduped.length, omittedFailures: failures.length };
+    return { ...base, truncated: deduped.length + failures.length + skipped > 0 || (minimalDiscovery?.omittedCandidates ?? 0) > 0, omitted: deduped.length + failures.length, omittedRecords: deduped.length, omittedFailures: failures.length };
   }
   // failures[] and envelope metadata share the output budget with records: reserve room first.
   // The budget measures the emitted indented JSON in UTF-8 bytes (see budget.mjs).
   const failuresBytes = failures.reduce((sum, failure) => sum + serializedBytes(failure) + 2, 0);
-  const recordAllowance = Math.max(0, maxChars - serializedBytes(base) - failuresBytes);
+  const discoveryBytes = discoverySource ? Math.max(0, serializedBytes(discoverySource) - serializedBytes(minimalDiscovery)) : 0;
+  const recordAllowance = Math.max(0, maxChars - serializedBytes(base) - failuresBytes - discoveryBytes);
   const bounded = boundContext(deduped, { ...options, maxChars: Math.floor(recordAllowance * 0.8) });
-  const result = { records: bounded.records, failures: [], truncated: bounded.truncated, omitted: 0, omittedRecords: 0, omittedFailures: 0, skipped, status, code };
+  const result = { records: bounded.records, failures: [], truncated: bounded.truncated, omitted: 0, omittedRecords: 0, omittedFailures: 0, skipped, status, code, ...(discoverySource ? { discovery: structuredClone(discoverySource) } : {}) };
   for (const failure of failures) {
     result.failures.push(failure);
     if (serializedBytes(result) > maxChars) result.failures.pop();
@@ -899,9 +919,12 @@ export async function collect(urls, options = {}) {
     result.omittedRecords = deduped.length - result.records.length;
     result.omittedFailures = failures.length - result.failures.length;
     result.omitted = result.omittedRecords + result.omittedFailures;
-    result.truncated = bounded.truncated || result.omitted > 0 || skipped > 0;
+    result.truncated = bounded.truncated || result.omitted > 0 || skipped > 0 || (result.discovery?.omittedCandidates ?? 0) > 0;
     if (serializedBytes(result) <= maxChars) break;
-    if (result.failures.length) result.failures.pop();
+    if (result.discovery?.candidates?.length) { result.discovery.candidates.pop(); result.discovery.omittedCandidates = (result.discovery.omittedCandidates ?? 0) + 1; }
+    else if (result.discovery?.backends?.length) result.discovery.backends.pop();
+    else if (result.discovery?.attempts?.length > 1) result.discovery.attempts.pop();
+    else if (result.failures.length) result.failures.pop();
     else if (result.records.length) result.records.pop();
     else break; // minimal-envelope soft floor
   }
@@ -913,34 +936,18 @@ export async function collect(urls, options = {}) {
 export async function searchQuery(query, options = {}) {
   const budget = createBudget(options);
   const maxCandidates = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates >= 0 ? Math.min(options.maxCandidates, 20) : 10;
-  const maxChars = Math.max(0, Number(options.maxChars ?? 12_000) || 0);
   const policy = options.policy ?? (options.allowHostedKeyless === true || process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === '1' ? { allowHostedKeyless: true } : {});
   const found = await discover(query, { ...options, budget, maxCandidates, policy });
   const candidates = found.candidates.slice(0, maxCandidates);
   // Published candidates are redacted like record URLs; retrieval uses the originals.
   const published = candidates.map((candidate) => ({ ...candidate, url: redactUrl(candidate.url) }));
   const omittedCandidates = Math.max(0, (found.offered ?? candidates.length) - candidates.length);
-  const discovery = { provider: found.provider, status: found.status, code: found.code, attempts: found.attempts, backends: found.backends, dropped: found.dropped, omittedCandidates, candidates: published };
-  // The byte budget covers the whole emitted object, discovery included.
-  const fitDiscovery = (result) => {
-    while (serializedBytes(result) > maxChars) {
-      if (result.discovery.candidates.length) { result.discovery.candidates.pop(); result.discovery.omittedCandidates += 1; }
-      else if (result.discovery.backends.length) result.discovery.backends.pop();
-      else if (result.discovery.attempts.length > 1) result.discovery.attempts.pop();
-      else break;
-      result.truncated = true;
-    }
-    return result;
-  };
+  const discovery = { provider: found.provider, status: found.status, code: found.code, attempts: found.attempts, backends: found.backends, dropped: found.dropped, duplicates: found.duplicates ?? 0, omittedCandidates, candidates: published };
   if (!candidates.length) {
     const status = found.status === 'cancelled' || found.status === 'budget_exhausted' ? found.status : 'failed';
-    return fitDiscovery({
-      records: [], failures: [], truncated: found.dropped > 0 || omittedCandidates > 0, omitted: 0, omittedRecords: 0, omittedFailures: 0,
-      skipped: 0, status, code: found.code || 'NO_SEARCH_PROVIDER', discovery,
-    });
+    return collect([], { ...options, budget, deadlineAt: budget.deadlineAt, signal: budget.signal, discovery, statusOverride: { status, code: found.code || 'NO_SEARCH_PROVIDER' } });
   }
-  const result = await collect(candidates.map((candidate) => candidate.url), { ...options, deadlineAt: budget.deadlineAt, signal: budget.signal });
-  return fitDiscovery({ ...result, discovery });
+  return collect(candidates.map((candidate) => candidate.url), { ...options, budget, deadlineAt: budget.deadlineAt, signal: budget.signal, discovery });
 }
 
 function boundedInt(value, flag) {
@@ -957,23 +964,26 @@ function boundedNumber(value, fallback) {
 function parseArgs(argv) {
   const urls = [];
   const options = { json: false };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--url') urls.push(argv[++i]);
-    else if (arg === '--query') options.query = argv[++i];
-    else if (arg === '--max-candidates') options.maxCandidates = boundedInt(argv[++i], '--max-candidates');
+  let args = argv;
+  if (argv[0] === 'search') { options.query = argv[1]; args = argv.slice(2); }
+  else if (argv[0] === 'read') { if (argv[1] !== undefined) urls.push(argv[1]); args = argv.slice(2); }
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--url') urls.push(args[++i]);
+    else if (arg === '--query') options.query = args[++i];
+    else if (arg === '--max-candidates') options.maxCandidates = boundedInt(args[++i], '--max-candidates');
     else if (arg === '--allow-hosted-keyless') options.allowHostedKeyless = true;
-    else if (arg === '--max-results') options.maxResults = boundedInt(argv[++i], '--max-results');
-    else if (arg === '--max-chars') options.maxChars = boundedInt(argv[++i], '--max-chars');
-    else if (arg === '--max-age-days') options.maxAgeDays = boundedInt(argv[++i], '--max-age-days');
-    else if (arg === '--deadline-ms') options.deadlineMs = boundedInt(argv[++i], '--deadline-ms');
-    else if (arg === '--max-urls') options.maxUrls = boundedInt(argv[++i], '--max-urls');
-    else if (arg === '--max-attempts') options.maxAttempts = boundedInt(argv[++i], '--max-attempts');
+    else if (arg === '--max-results') options.maxResults = boundedInt(args[++i], '--max-results');
+    else if (arg === '--max-chars') options.maxChars = boundedInt(args[++i], '--max-chars');
+    else if (arg === '--max-age-days') options.maxAgeDays = boundedInt(args[++i], '--max-age-days');
+    else if (arg === '--deadline-ms') options.deadlineMs = boundedInt(args[++i], '--deadline-ms');
+    else if (arg === '--max-urls') options.maxUrls = boundedInt(args[++i], '--max-urls');
+    else if (arg === '--max-attempts') options.maxAttempts = boundedInt(args[++i], '--max-attempts');
     else if (arg === '--json') options.json = true;
     else if (arg === '--help') options.help = true;
     else throw new Error('unknown option');
   }
-  if (!options.help && !urls.length && options.query === undefined) throw new Error('usage: search.mjs --url <http(s)://...> [--url <...>] [--json] | --query <text> [--json]');
+  if (!options.help && !urls.length && (options.query === undefined || (typeof options.query === 'string' && !options.query.trim()))) throw new Error('usage: search.mjs search <query> [--json] | read <url> [--json] | --url <http(s)://...> [--url <...>] [--json] | --query <text> [--json]');
   if (options.query !== undefined && urls.length) throw new Error('usage: --query and --url are mutually exclusive');
   return { urls, options };
 }

@@ -20,6 +20,8 @@ node skills/pi-data-search/bin/search.mjs \
   --max-results 10 --max-chars 12000 --json
 ```
 
+Subcommand forms are equivalent: `read <url>` ≡ `--url`, `search <query>` ≡ `--query` (query and URL/fetch modes remain mutually exclusive). Discovery is policy-blocked by default (`NO_SEARCH_PROVIDER`); `--allow-hosted-keyless` or `RESEARCH_ALLOW_HOSTED_KEYLESS=1` opts in. Default overall deadline: 120 s (`--deadline-ms`).
+
 ## Configuration
 
 | Variable | Default | Purpose |
