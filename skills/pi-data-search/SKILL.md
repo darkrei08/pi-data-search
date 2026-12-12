@@ -36,7 +36,10 @@ Provider endpoints, live MCP tool names, payload shapes, and credentials are imp
 | Query or discovery | Discovery tool, then exactly one evidence owner for each selected canonical URL |
 | Official library/API docs | Discovery (Context7 allowed) to the official canonical URL, then one owner; record library/version |
 | GitHub state | `gh` only; raw file content via the helper only when needed |
-| Anti-bot, JS rendering, authenticated session, or durable dataset | The single explicit owner named in `references/providers.md` |
+| Ordinary JavaScript rendering (no gate encountered) | Helper chain (Crawl4AI step), or the single explicit owner named in `references/providers.md` |
+| Challenge, login wall, or access denied | Terminal gate: stop, record the failure, never bypass via another route or owner |
+| Authenticated or interactive session | BrowserOS only, after explicit human authorization with a dedicated profile |
+| Anti-bot extraction or durable dataset | The single explicit owner named in `references/providers.md` |
 | Comparison | At least two independent canonical sources; mark disagreement |
 
 ## Output Contract

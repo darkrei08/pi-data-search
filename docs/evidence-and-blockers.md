@@ -5,6 +5,7 @@
 - Project: [pi-data-search](https://github.com/darkrei08/pi-data-search) owns the skill, zero-dependency helper, tests, and documentation.
 - Files: `skills/pi-data-search/SKILL.md`, `skills/pi-data-search/bin/search.mjs`, `skills/pi-data-search/references/providers.md`, and `tests/pi-data-search.test.mjs`.
 - No credentials, browser profiles, compose files, volumes, or generated setup files are included; provider deployments run under operator configuration.
+- Historical provenance (record only, no runtime dependency): initial standalone extraction source commit `346faba` (2026-10-27); routing and local credential-contract source commit `bc5f836` (2026-11-19), both from the companion repository's history at extraction time.
 
 ## Verified provider surfaces
 
