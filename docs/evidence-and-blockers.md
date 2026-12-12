@@ -13,9 +13,9 @@ The pinned source evidence records these allowed, non-overlapping surfaces:
 - HTTP owns known public static pages and standard HTTP APIs through the requested `http(s)` URL.
 - Firecrawl owns search, site crawl, scrape, parse, and Markdown through the configured Pi MCP bridge, using only tools returned by its live `tools/list`.
 - Crawl4AI owns configured JavaScript-capable crawl and structured extraction through `CRAWL4AI_URL`, with bearer token from `CRAWL4AI_API_TOKEN`.
-- Lightpanda owns lightweight JavaScript rendering through an existing CDP adapter such as Scrape_01; the skill does not hand-roll CDP.
+- Lightpanda is retired in contract v1 (reference only); it formerly owned lightweight JavaScript rendering through an existing CDP adapter such as Scrape_01; the skill does not hand-roll CDP.
 - BrowserOS neo owns interactive or authenticated/stateful sessions only after explicit human authorization and with a dedicated profile.
-- Playwright owns only remaining full-browser compatibility through `PLAYWRIGHT_URL`, enabled only with `RESEARCH_ENABLE_PLAYWRIGHT=1`.
+- Playwright is deprecated in contract v1 (compat only) and owns only remaining full-browser compatibility through `PLAYWRIGHT_URL`, enabled only with `RESEARCH_ENABLE_PLAYWRIGHT=1`.
 - Scrapling owns resilient direct extraction against anti-bot or fingerprint protection through a configured direct MCP/UI surface; this repository does not invent a standalone endpoint.
 - Scrape_01 owns durable dataset extraction, checkpoints, deduplication, and repair, not general or ad-hoc search.
 

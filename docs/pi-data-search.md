@@ -41,9 +41,9 @@ Choose one route owner from [`skills/pi-data-search/references/providers.md`](..
 - **HTTP** owns known public static pages and standard HTTP APIs.
 - **Firecrawl** owns search, site crawl, scrape, parse, and Markdown through live Firecrawl MCP tools.
 - **Crawl4AI** owns configured JavaScript-capable crawl and structured extraction.
-- **Lightpanda** owns lightweight JavaScript rendering through an existing CDP adapter.
+- **Lightpanda** is retired in contract v1 (reference only, never selectable); it formerly owned lightweight JavaScript rendering through an existing CDP adapter.
 - **BrowserOS** owns interactive or authenticated/stateful sessions after explicit human authorization.
-- **Playwright** owns only remaining full-browser compatibility, and only as the opt-in final helper fallback.
+- **Playwright** is deprecated in contract v1 (compat only, not for new installs) and owns only remaining full-browser compatibility, and only as the opt-in final helper fallback.
 - **Scrapling** owns resilient direct extraction against anti-bot or fingerprint protection through configured MCP/UI extraction.
 - **Scrape_01** owns durable datasets, checkpoints, deduplication, and repair, never ad-hoc search.
 
@@ -56,11 +56,11 @@ Within Pi routing, only the zero-dependency helper performs automatic fallback, 
 - **GitHub**: prefer repository, release, issue, or source URLs. Keep canonical URLs and distinguish source facts from inferred behavior.
 - **Comparisons**: collect at least two independent canonical sources, deduplicate them, record disagreements, and cite every conclusion.
 - **Freshness**: `fresh` means the source publication/update date is within `RESEARCH_MAX_AGE_DAYS`; `stale` means older; `unknown` means no trustworthy source date. Retrieval age is a separate field (`retrieval.ageDays`): a recent retrieval never makes a source look recently published. Do not silently treat unknown as fresh.
-- **Fallback**: follow only the selected matrix row. For helper-owned URLs, use HTTP, then configured Crawl4AI, then opt-in Playwright once each; explicit Firecrawl, Lightpanda, BrowserOS, Scrapling, and Scrape_01 routes do not become automatic attempts. Recoverable failures (network error, 5xx, empty result) preserve the attempt error and continue to the next helper step; terminal gates (401/403/407/429, helper stop codes, missing or rejected configuration, unauthorized explicit route) stop the route, preserve the failure, and name the operator action. Never invent evidence.
+- **Fallback**: follow only the selected matrix row. For helper-owned URLs, use HTTP, then configured Crawl4AI, then opt-in Playwright once each; explicit Firecrawl, Lightpanda, BrowserOS, Scrapling, and Scrape_01 routes do not become automatic attempts. Recoverable failures (network error, 5xx, empty result) preserve the attempt error and continue to the next helper step; terminal gates (401/403/407/429, helper stop codes, rejected configuration, unauthorized explicit route) stop the route, preserve the failure, and name the operator action; missing configuration on an optional helper provider only records `PROVIDER_NOT_CONFIGURED` and the chain continues, while missing configuration on an explicitly selected route stops that route. Never invent evidence.
 
 ## Output contract
 
-The helper emits `records`, `failures`, `truncated`, and `omitted`. Each record includes `citation`, `freshness`, `provider`, `sourceType`, and bounded `text`.
+The helper emits `records`, `failures`, `truncated`, and `omitted`. Each record includes `citation`, `freshness`, `retrieval`, `retrievedAt`, `provider`, `sourceType`, and bounded `text`.
 
 ## Verification
 
