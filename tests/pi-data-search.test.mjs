@@ -78,7 +78,7 @@ test('deduplicates canonical URLs and repeated content, then bounds context', ()
   const unique = deduplicate(records);
   assert.equal(unique.length, 2);
   assert.deepEqual(unique[0].providers, ['http', 'crawl4ai']);
-  const bounded = boundContext(unique, { maxResults: 1, maxChars: 30 });
+  const bounded = boundContext(unique, { maxResults: 1, maxChars: 111 });
   assert.equal(bounded.records.length, 1);
   assert.equal(bounded.records[0].text, 'same t…');
   assert.equal(bounded.truncated, true);
@@ -843,15 +843,15 @@ test('bounding reports clipping and omission consistently', () => {
   assert.equal(overUrl.records.length, 0);
   assert.equal(overUrl.truncated, false);
   assert.equal(overUrl.omitted, 2);
-  const clipped = boundContext(two, { maxResults: 5, maxChars: 26 });
+  const clipped = boundContext(two, { maxResults: 5, maxChars: 46 });
   assert.equal(clipped.truncated, true);
   assert.equal(clipped.records[0].text, 'abc…');
   const titled = [{ url: 'https://example.test/1', text: 'abcde', title: 'a very long title here', citation: { url: 'https://example.test/1', title: 'a very long title here' } }];
   const titleBounded = boundContext(titled, { maxResults: 5, maxChars: 10 });
   assert.equal(titleBounded.records.length, 0);
   assert.equal(titleBounded.omitted, 1);
-  const titleFit = boundContext(titled, { maxResults: 5, maxChars: 52 });
-  assert.equal(titleFit.records[0].title.length * 2 + titleFit.records[0].text.length + 44 <= 52, true);
+  const titleFit = boundContext(titled, { maxResults: 5, maxChars: 140 });
+  assert.equal(JSON.stringify(titleFit.records[0]).length <= 140, true);
 });
 
 test('source freshness uses provider dates and retrieval stays separate', async () => {
@@ -896,5 +896,88 @@ test('Playwright payloads are validated like any other provider', async () => {
     }
   } finally {
     await close(target.server);
+  }
+});
+
+test('evidence text is redacted like titles and URLs', async () => {
+  const fixture = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<html><head><title>Doc</title></head><body><p>See https://x.test/docs?api_key=secretvalue and ?token=abc123 for details</p></body></html>');
+  });
+  try {
+    const { record } = await fetchResearch(`${fixture.url}/docs`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.doesNotMatch(record.text, /secretvalue|abc123/);
+    assert.match(record.text, /<redacted>/);
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('Playwright results without a matching source URL are rejected', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  try {
+    for (const payload of [{ text: '# Hi' }, { url: 'not a url', text: '# Hi' }]) {
+      const browser = await listen((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)); });
+      try {
+        await assert.rejects(fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: '', playwrightUrl: `${browser.url}/scrape`, enablePlaywright: true }), (error) => {
+          assert.equal(error.attempts.find((attempt) => attempt.provider === 'playwright').code, 'URL_MISMATCH');
+          return true;
+        });
+      } finally {
+        await close(browser.server);
+      }
+    }
+  } finally {
+    await close(target.server);
+  }
+});
+
+test('Crawl4AI single result without a source URL is rejected, not guessed', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ results: [{ markdown: '# Hi' }] })); });
+  try {
+    await assert.rejects(fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.attempts.find((attempt) => attempt.provider === 'crawl4ai').code, 'URL_MISMATCH');
+      return true;
+    });
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('collect bounds serialized failures inside the output budget', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  try {
+    const urls = Array.from({ length: 40 }, (_, index) => `${target.url}/missing-${index}`);
+    const result = await collect(urls, { allowPrivateNetwork: true, timeoutMs: 200, crawl4aiUrl: '', maxChars: 600 });
+    assert.equal(result.records.length, 0);
+    assert.ok(result.failures.length < 40, 'failures must be bounded');
+    assert.ok(JSON.stringify(result).length <= 600, `serialized ${JSON.stringify(result).length} exceeds budget`);
+    assert.ok(result.omitted > 0);
+  } finally {
+    await close(target.server);
+  }
+});
+
+test('boundContext reports truncation when only the title is clipped', () => {
+  const longTitle = 'x'.repeat(100);
+  const bounded = boundContext([{ url: 'https://example.test/a', title: longTitle, text: 'hi', citation: { url: 'https://example.test/a', title: longTitle } }], { maxChars: 160 });
+  assert.equal(bounded.truncated, true);
+  assert.ok(bounded.records[0].title.length < longTitle.length);
+});
+
+test('HTTP redirect keeps requested URL provenance beside the final citation', async () => {
+  const fixture = await listen((req, res) => {
+    if (req.url === '/old') { res.writeHead(302, { location: '/page' }); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<html><head><title>Page</title></head><body><p>Redirected content</p></body></html>');
+  });
+  try {
+    const { record } = await fetchResearch(`${fixture.url}/old`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.match(record.citation.url, /\/page$/);
+    assert.equal(record.requestedUrl, `${fixture.url}/old`);
+  } finally {
+    await close(fixture.server);
   }
 });

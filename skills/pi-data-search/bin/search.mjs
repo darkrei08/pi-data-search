@@ -275,10 +275,16 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
   for (const record of records.slice(0, Math.max(0, Number(maxResults) || 0))) {
     if (remaining <= 0) break; // omitted already reports the dropped records
     // Fixed identity fields count against the same output budget as titles and text.
-    const fixedCost = (typeof record.url === 'string' ? record.url.length : 0)
-      + (typeof record.citation?.url === 'string' ? record.citation.url.length : 0)
-      + (Array.isArray(record.duplicateUrls) ? record.duplicateUrls.join('').length : 0)
-      + (record.attempts ? JSON.stringify(record.attempts).length : 0);
+    // Serialized skeleton cost: every field except title/text bodies counts, not only URLs.
+    let fixedCost;
+    try {
+      const skeleton = { ...record, text: '' };
+      if (record.title !== undefined) skeleton.title = '';
+      if (record.citation) skeleton.citation = { ...record.citation, title: '' };
+      fixedCost = JSON.stringify(skeleton).length;
+    } catch {
+      fixedCost = Number.MAX_SAFE_INTEGER;
+    }
     if (fixedCost > remaining) continue; // fixed fields alone exceed the budget: omit this record
     remaining -= fixedCost;
     // Titles are duplicated in citation.title, so both copies count against the budget.
@@ -297,7 +303,7 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
     if (hasCitationTitle) bounded.citation = { ...record.citation, title };
     result.push(bounded);
     remaining -= nextText.length;
-    truncated ||= clipped;
+    truncated ||= clipped || titleClipped;
   }
   return { records: result, truncated, omitted: Math.max(0, records.length - result.length) };
 }
@@ -551,14 +557,19 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
   }
 }
 
-function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays, updatedAt = null }) {
+function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays, updatedAt = null, requestedUrl = null }) {
   // Every identity field is masked, not only the citation: an empty title falls back to the URL.
   const canonicalUrl = redactUrl(canonicalizeUrl(url));
   const displayTitle = redactText(normalizeText(title) || canonicalUrl);
+  let redirectProvenance = {};
+  try {
+    if (requestedUrl && canonicalizeUrl(requestedUrl) !== canonicalUrl) redirectProvenance = { requestedUrl: redactUrl(canonicalizeUrl(requestedUrl)) };
+  } catch { redirectProvenance = {}; }
   return {
     url: canonicalUrl,
     title: displayTitle,
-    text: normalizeText(text),
+    text: redactText(normalizeText(text)),
+    ...redirectProvenance,
     provider,
     sourceType: classifySource(canonicalUrl),
     retrievedAt,
@@ -596,7 +607,7 @@ function crawlPayload(payload, requestedUrl) {
     if (!entry || typeof entry.url !== 'string') return false;
     try { return canonicalizeUrl(entry.url) === wanted; } catch { return false; }
   });
-  const item = matched || (candidates.length === 1 && !candidates[0]?.url ? candidates[0] : null);
+  const item = matched;
   if (!item) throw errorWithCode('URL_MISMATCH', 'crawl4ai returned a different source URL');
   if (GATED_STATUSES.has(item.status_code)) throw errorWithCode('GATED_DESTINATION', 'crawl4ai result is gated');
   if (item.success === false) throw errorWithCode('PROVIDER_FAILED', 'crawl4ai reported an unsuccessful result');
@@ -611,7 +622,7 @@ function crawlPayload(payload, requestedUrl) {
     if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'crawl4ai result is a challenge page');
   }
   if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'crawl4ai returned no text');
-  return { url: matched ? item.url : requestedUrl, title: item.title || item.metadata?.title || '', text };
+  return { url: item.url, title: item.title || item.metadata?.title || '', text };
 }
 
 async function fetchHttp(url, options) {
@@ -638,7 +649,7 @@ async function fetchHttp(url, options) {
     if (jsonError(jsonPayload) || entries.some((entry) => jsonError(entry))) throw errorWithCode('PROVIDER_FAILED', 'http JSON response is an application-level error');
     const text = payloadText(jsonPayload);
     if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'http JSON response carried no text');
-    return providerRecord({ url: finalUrl, provider: 'http', title: jsonPayload?.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays, updatedAt });
+    return providerRecord({ url: finalUrl, provider: 'http', title: jsonPayload?.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays, updatedAt, requestedUrl: url });
   }
   const title = htmlTitle(body);
   const text = htmlText(body);
@@ -648,7 +659,7 @@ async function fetchHttp(url, options) {
   if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'destination returned a challenge page');
   if (kind === 'js-shell') throw errorWithCode('JS_SHELL', 'destination returned an empty JavaScript shell');
   if (kind === 'empty') throw errorWithCode('EMPTY_CONTENT', 'http returned no readable text');
-  return providerRecord({ url: finalUrl, provider: 'http', title, text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays, updatedAt });
+  return providerRecord({ url: finalUrl, provider: 'http', title, text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays, updatedAt, requestedUrl: url });
 }
 
 async function fetchCrawl4ai(url, options) {
@@ -675,7 +686,6 @@ async function fetchPlaywright(url, options) {
   if (GATED_STATUSES.has(payload.status_code)) throw errorWithCode('GATED_DESTINATION', 'playwright result is gated');
   if (jsonGate(payload)) throw errorWithCode('GATED_DESTINATION', 'playwright result is gated');
   if ((Number.isFinite(Number(payload.status_code)) && Number(payload.status_code) >= 400) || payload.error || payload.success === false) throw errorWithCode('PROVIDER_FAILED', 'playwright reported an error');
-  if (payload.url && canonicalizeUrl(payload.url) !== canonicalizeUrl(url)) throw errorWithCode('URL_MISMATCH', 'playwright returned a different source URL');
   const text = typeof payload.text === 'string' ? payload.text : typeof payload.markdown === 'string' ? payload.markdown : '';
   if (typeof payload.html === 'string') {
     const kind = classifyHtml({ html: payload.html, text, title: payload.title || '' });
@@ -683,6 +693,10 @@ async function fetchPlaywright(url, options) {
     if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'playwright result is a challenge page');
   }
   if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'playwright returned no text');
+  assertNotGate(text, payload.title || '');
+  let sourceMatches = false;
+  try { sourceMatches = typeof payload.url === 'string' && payload.url.trim() !== '' && canonicalizeUrl(payload.url) === canonicalizeUrl(url); } catch { sourceMatches = false; }
+  if (!sourceMatches) throw errorWithCode('URL_MISMATCH', 'playwright returned no matching source URL');
   return providerRecord({ url, provider: 'playwright', title: payload.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
 }
 
@@ -775,7 +789,16 @@ export async function collect(urls, options = {}) {
     } catch (error) { failures.push({ url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] }); }
   }
   const bounded = boundContext(deduplicate(records), options);
-  return { records: bounded.records, failures, truncated: bounded.truncated, omitted: bounded.omitted };
+  // failures[] and envelope metadata share the output budget with records.
+  const maxChars = Math.max(0, Number(options.maxChars ?? 12_000) || 0);
+  const result = { records: bounded.records, failures: [], truncated: bounded.truncated, omitted: bounded.omitted };
+  for (const failure of failures) {
+    result.failures.push(failure);
+    if (JSON.stringify(result).length > maxChars) { result.failures.pop(); result.omitted += 1; }
+  }
+  while (result.failures.length && JSON.stringify(result).length > maxChars) { result.failures.pop(); result.omitted += 1; }
+  while (result.records.length && JSON.stringify(result).length > maxChars) { result.records.pop(); result.omitted += 1; }
+  return result;
 }
 
 function boundedInt(value, flag) {
