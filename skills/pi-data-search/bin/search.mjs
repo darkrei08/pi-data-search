@@ -7,6 +7,7 @@ import * as http from 'node:http';
 import * as https from 'node:https';
 import { isIP } from 'node:net';
 import { pathToFileURL } from 'node:url';
+import { createBudget, serializedBytes } from './budget.mjs';
 
 const DEFAULT_MAX_BYTES = 2_000_000;
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -131,7 +132,8 @@ function isLocalHostname(hostname) {
 
 // Resolves once and returns the addresses every later connection is pinned to, so a second
 // DNS answer cannot redirect the request. Empty, malformed or mixed answers fail closed.
-async function resolveDestination(url, { allowPrivateNetwork = false, lookupImpl = dnsLookup, timeoutMs } = {}) {
+async function resolveDestination(url, { allowPrivateNetwork = false, lookupImpl = dnsLookup, timeoutMs, signal } = {}) {
+  if (url.username || url.password) throw errorWithCode('UNSAFE_DESTINATION', 'destination must not embed credentials');
   const host = url.hostname.replace(/^\[|\]$/g, '');
   const literal = isIP(host);
   let entries;
@@ -141,14 +143,23 @@ async function resolveDestination(url, { allowPrivateNetwork = false, lookupImpl
     if (timeoutMs !== undefined && timeoutMs <= 0) throw errorWithCode('TIMEOUT', `dns lookup timed out: ${url.hostname}`);
     let timer;
     let timedOut = false;
+    let aborted = false;
+    let onAbort;
     try {
+      const abortPromise = signal ? new Promise((_, reject) => {
+        onAbort = () => { aborted = true; reject(errorWithCode('CANCELLED', 'research cancelled')); };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }) : new Promise(() => {});
       entries = await Promise.race([
         lookupImpl(host, { all: true, verbatim: true }),
         new Promise((resolve) => { timer = setTimeout(() => { timedOut = true; resolve(null); }, Math.min(DNS_TIMEOUT_MS, timeoutMs > 0 ? timeoutMs : DNS_TIMEOUT_MS)); }),
+        abortPromise,
       ]);
     } catch {
+      if (aborted || signal?.aborted) throw signal?.reason?.code === 'TIMEOUT' ? errorWithCode('TIMEOUT', 'dns lookup timed out') : errorWithCode('CANCELLED', 'research cancelled');
       throw errorWithCode('DNS_FAILED', `dns lookup failed: ${url.hostname}`);
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); }
     if (timedOut) throw errorWithCode('TIMEOUT', `dns lookup timed out: ${url.hostname}`);
   }
   if (!Array.isArray(entries) || entries.length === 0) throw errorWithCode('UNSAFE_DESTINATION', `destination did not resolve: ${url.hostname}`);
@@ -191,7 +202,9 @@ function redactUrl(value) {
   url.username = '';
   url.password = '';
   for (const key of [...new Set(url.searchParams.keys())]) {
-    if (!SENSITIVE_PARAMS.has(key.toLowerCase())) continue;
+    const lower = key.toLowerCase();
+    const signed = lower.endsWith('signature') || lower.endsWith('-token') || lower.endsWith('_token') || lower.includes('credential');
+    if (!SENSITIVE_PARAMS.has(lower) && !signed) continue;
     const count = url.searchParams.getAll(key).length;
     url.searchParams.delete(key);
     for (let index = 0; index < count; index++) url.searchParams.append(key, '<redacted>');
@@ -202,7 +215,13 @@ function redactUrl(value) {
 // Provider titles are free text: mask credential parameters in any URL they embed.
 function redactText(value) {
   const urlsMasked = value.replace(/https?:\/\/[^\s"'<>]+/gi, (candidate) => { try { return redactUrl(candidate); } catch { return candidate.replace(/:\/\/[^/\s"'<>]*@/, '://'); } });
-  return urlsMasked.replace(/([?&][A-Za-z0-9_-]*=)[^&\s"'<>]+/g, (match, prefix) => SENSITIVE_PARAMS.has(prefix.slice(1, -1).toLowerCase()) ? `${prefix}<redacted>` : match);
+  return urlsMasked
+    .replace(/("(?:api[_-]?key|access[_-]?token|auth[_-]?token|token|refresh_token|id_token|client[_-]?secret|secret|password|passwd)"\s*:\s*")[^"]*(")/gi, '$1<redacted>$2')
+    .replace(/((?:authorization)\s*:\s*(?:bearer|basic)\s+)\S+/gi, '$1<redacted>')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9\-._~+/]+={0,2}/g, '$1 <redacted>')
+    .replace(/((?:api[_-]?key|access[_-]?token|auth[_-]?token|token|client[_-]?secret|secret|password|passwd|pwd)\s*[:=]\s*)[^\s"'<>]+/gi, '$1<redacted>')
+    .replace(/(%3F|%26)([A-Za-z0-9_-]+%3D)[^&\s"'<>%]+/gi, (match, prefix, name) => { let key; try { key = decodeURIComponent(name.slice(0, -3)).toLowerCase(); } catch { return match; } return SENSITIVE_PARAMS.has(key) ? `${prefix}${name}<redacted>` : match; })
+    .replace(/([?&][A-Za-z0-9_-]*=)[^&\s"'<>]+/g, (match, prefix) => SENSITIVE_PARAMS.has(prefix.slice(1, -1).toLowerCase()) ? `${prefix}<redacted>` : match);
 }
 
 export function classifySource(value) {
@@ -380,6 +399,8 @@ function classifyHtml({ html, text, title }) {
   if (imperativeHits >= 1 && (imperativeCount >= 2 || [/verify you are human/i, /enable javascript and cookies/i, /checking your browser/i].some((pattern) => pattern.test(text.slice(0, 300))))) return 'challenge';
   if (text.length < 400 && /(\bcaptcha\b[^.!?\n]{0,30}\b(required|verify|complete|solve)\b|\b(complete|verify|solve)\b[^.!?\n]{0,30}\bcaptcha\b)/i.test(text)) return 'challenge';
   if (CHALLENGE_WEAK.test(text) && text.length < 600 && (/<form/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html) || challengeMarkers)) return 'challenge';
+  // Challenge markup alone is a gate even without challenge wording in visible text.
+  if (/cf-challenge|challenge-platform|_cf_chl|turnstile/i.test(html)) return 'challenge';
   if (/\b(loading|please wait)\b/i.test(text) && text.length < 60 && looksLikeShell) return 'js-shell';
   // htmlText includes the <title>: a shell whose only text is its title has no body content.
   const bodyText = title ? normalizeText(text.replace(title, '')) : text;
@@ -397,6 +418,7 @@ function assertNotGate(text, title = '') {
   const kind = classifyHtml({ html: '', text, title });
   if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'provider returned a challenge page');
   if (kind === 'login-wall') throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
+  if (/^\s*access denied\b/i.test(title.trim()) || /^\s*access denied\b/i.test(text.trim())) throw errorWithCode('GATED_DESTINATION', 'provider returned an access-denied page');
   if (text.length < 600 && /(sign in|log in|authentication required)/i.test(title) && LOGIN_PATTERN.test(text)) throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
   if (text.length < 400 && /^(authentication required|sign in|log in|login required|access denied|unauthorized)\b/i.test(text.trim())) throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
   if (text.length < 400 && /\b(log in|sign in)\s+(to\s+)?(continue|access|view|download|proceed|read|comment|post|with|using|via)\b/i.test(text.slice(0, 200))) throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
@@ -524,9 +546,18 @@ function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
   });
 }
 
-async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = DEFAULT_MAX_BYTES, allowPrivateNetwork = false, lookupImpl = dnsLookup, pinnedAddresses } = {}) {
+async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = DEFAULT_MAX_BYTES, allowPrivateNetwork = false, lookupImpl = dnsLookup, pinnedAddresses, signal, deadlineAt } = {}) {
+  if (signal?.aborted) throw errorWithCode('CANCELLED', 'research cancelled');
+  if (deadlineAt !== null && deadlineAt !== undefined) {
+    const remaining = deadlineAt - performance.now();
+    if (remaining <= 0) throw errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted');
+    timeoutMs = Math.min(timeoutMs, remaining);
+  }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(errorWithCode('TIMEOUT', 'request timed out')), timeoutMs);
   const deadline = Date.now() + timeoutMs;
   // Addresses validated for an origin are reused across its redirect hops (no TOCTOU re-resolution).
   const addressCache = new Map(pinnedAddresses || []);
@@ -541,7 +572,7 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
       const trusted = trustedOrigin !== null && current.origin === trustedOrigin;
       let addresses = addressCache.get(current.origin);
       if (!addresses) {
-        addresses = await resolveDestination(current, { allowPrivateNetwork: trusted, lookupImpl, timeoutMs: deadline - Date.now() });
+        addresses = await resolveDestination(current, { allowPrivateNetwork: trusted, lookupImpl, timeoutMs: deadline - Date.now(), signal: controller.signal });
         addressCache.set(current.origin, addresses);
       }
       const response = await pinnedRequest(current, currentInit, { addresses, timeoutMs: deadline - Date.now(), maxBytes, signal: controller.signal });
@@ -551,6 +582,7 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
         if (!location) throw errorWithCode('BAD_REDIRECT', `HTTP ${response.status} without a location from ${safeOrigin(current)}`);
         let next;
         try { next = new URL(location, current); } catch { throw errorWithCode('BAD_REDIRECT', `malformed redirect from ${safeOrigin(current)}`); }
+        if (next.username || next.password) throw errorWithCode('UNSAFE_DESTINATION', 'destination must not embed credentials');
         if (!/^https?:$/.test(next.protocol)) throw errorWithCode('UNSAFE_DESTINATION', 'redirect must stay on http or https');
         if (current.protocol === 'https:' && next.protocol === 'http:') throw errorWithCode('UNSAFE_DESTINATION', 'redirect would downgrade https to http');
         // A provider endpoint only follows its own origin; never send its credentials or body elsewhere.
@@ -573,6 +605,7 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
     throw errorWithCode('TOO_MANY_REDIRECTS', `too many redirects (more than ${MAX_REDIRECTS}) from ${safeOrigin(url)}`);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -732,7 +765,21 @@ export async function fetchResearch(url, overrides = {}) {
     // Trusted-endpoint and test-only exemption. There is deliberately no environment bypass.
     allowPrivateNetwork: overrides.allowPrivateNetwork ?? false,
     lookupImpl: overrides.lookupImpl ?? dnsLookup,
+    signal: overrides.signal ?? null,
+    deadlineAt: overrides.deadlineAt ?? null,
+    maxAttemptsRemaining: overrides.maxAttemptsRemaining,
   };
+  if (options.signal?.aborted) {
+    const error = errorWithCode('CANCELLED', 'research cancelled');
+    error.attempts = [{ provider: 'http', code: 'CANCELLED', error: safeFailureDescription(error) }];
+    throw error;
+  }
+  if (options.deadlineAt !== null && performance.now() >= options.deadlineAt) {
+    const error = errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted');
+    error.attempts = [{ provider: 'http', code: 'BUDGET_EXHAUSTED', error: safeFailureDescription(error) }];
+    throw error;
+  }
+  if (options.deadlineAt !== null) options.timeoutMs = Math.min(options.timeoutMs, Math.max(1, options.deadlineAt - performance.now()));
   const startedAt = Date.now();
   let pinnedAddresses;
   try {
@@ -742,27 +789,45 @@ export async function fetchResearch(url, overrides = {}) {
     const batchCache = overrides.pinnedAddressCache instanceof Map ? overrides.pinnedAddressCache : null;
     let addresses = batchCache?.get(parsed.origin);
     if (!addresses) {
-      addresses = await resolveDestination(parsed, { allowPrivateNetwork: options.allowPrivateNetwork, lookupImpl: options.lookupImpl, timeoutMs: options.timeoutMs });
+      addresses = await resolveDestination(parsed, { allowPrivateNetwork: options.allowPrivateNetwork, lookupImpl: options.lookupImpl, timeoutMs: options.timeoutMs, signal: options.signal });
       batchCache?.set(parsed.origin, addresses);
     }
     pinnedAddresses = new Map([[parsed.origin, addresses]]);
   } catch (error) {
+    const budgetCode = options.signal?.aborted ? 'CANCELLED' : (options.deadlineAt !== null && options.deadlineAt - performance.now() <= 5 ? 'BUDGET_EXHAUSTED' : null);
+    if (budgetCode) error.code = budgetCode;
     error.attempts = [{ provider: 'http', code: error.code || 'INVALID_DESTINATION', error: safeFailureDescription(error) }];
     throw error;
   }
   // The per-request deadline covers validation DNS plus the http body reads.
   const httpOptions = { ...options, timeoutMs: Math.max(1, options.timeoutMs - (Date.now() - startedAt)), pinnedAddresses };
   const attempts = [];
+  let attemptsStarted = 0;
   let stopped = null;
   for (const [provider, fn] of [['http', fetchHttp], ['crawl4ai', fetchCrawl4ai], ['playwright', fetchPlaywright]]) {
+    if (typeof options.maxAttemptsRemaining === 'number' && attemptsStarted >= options.maxAttemptsRemaining) break;
+    if (options.signal?.aborted) { const error = errorWithCode('CANCELLED', 'research cancelled'); attempts.push({ provider, code: 'CANCELLED', error: safeFailureDescription(error) }); stopped = error; break; }
+    if (options.deadlineAt !== null && performance.now() >= options.deadlineAt) { const error = errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted'); attempts.push({ provider, code: 'BUDGET_EXHAUSTED', error: safeFailureDescription(error) }); stopped = error; break; }
+    attemptsStarted += 1;
     try {
-      const record = await fn(url, provider === 'http' ? httpOptions : options);
+      const baseOptions = provider === 'http' ? httpOptions : options;
+      const attemptOptions = options.deadlineAt !== null ? { ...baseOptions, timeoutMs: Math.min(baseOptions.timeoutMs, Math.max(1, options.deadlineAt - performance.now())) } : baseOptions;
+      const record = await fn(url, attemptOptions);
+      if (options.deadlineAt !== null && performance.now() >= options.deadlineAt) throw errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted');
       if (!record.text) throw errorWithCode('EMPTY_CONTENT', `${provider} returned no text`);
       assertNotGate(record.text, record.title);
       return { record, attempts };
     } catch (error) {
-      attempts.push({ provider, code: error.code || 'PROVIDER_FAILED', error: safeFailureDescription(error) });
+      const budgetCode = options.signal?.aborted ? 'CANCELLED' : (options.deadlineAt !== null && options.deadlineAt - performance.now() <= 5 ? 'BUDGET_EXHAUSTED' : null);
+      const effective = budgetCode ? errorWithCode(budgetCode, budgetCode === 'CANCELLED' ? 'research cancelled' : 'research budget exhausted') : error;
+      attempts.push({ provider, code: effective.code || 'PROVIDER_FAILED', error: safeFailureDescription(effective) });
+      if (budgetCode) { stopped = effective; break; }
       if (STOP_CODES.has(error.code)) { stopped = error; break; }
+      if (provider === 'http') {
+        let pathname = '';
+        try { pathname = new URL(url).pathname; } catch { pathname = ''; }
+        if (/\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|epub|rtf|zip|tar|gz|bz2|xz|7z|rar|exe|dmg|iso|bin)$/i.test(pathname)) { stopped = errorWithCode('UNSUPPORTED_FORMAT', 'binary document is not escalated to browser providers'); break; }
+      }
     }
   }
   const error = new Error(stopped ? `${STOP_ERROR_NAMES[stopped.code] || 'unsafe_destination'}: ${safeOrigin(url)}` : `provider_unavailable: ${safeOrigin(url)}`);
@@ -798,28 +863,70 @@ function safeFailureDescription(error) {
 }
 
 export async function collect(urls, options = {}) {
+  const budget = createBudget(options);
+  const maxAttempts = Number.isSafeInteger(options.maxAttempts) && options.maxAttempts >= 0 ? options.maxAttempts : Infinity;
+  const maxUrls = Number.isSafeInteger(options.maxUrls) && options.maxUrls >= 0 ? options.maxUrls : urls.length;
   const records = [];
   const failures = [];
   const pinnedAddressCache = new Map();
+  let attemptsUsed = 0;
+  let processed = 0;
+  let stopReason = null;
   for (const url of urls) {
+    if (budget.cancelled()) { stopReason = 'cancelled'; break; }
+    if (processed >= maxUrls || attemptsUsed >= maxAttempts || budget.exhausted()) { stopReason = 'budget_exhausted'; break; }
+    processed += 1;
     try {
-      const { record, attempts } = await fetchResearch(url, { ...options, pinnedAddressCache });
+      const { record, attempts } = await fetchResearch(url, { ...options, pinnedAddressCache, deadlineAt: budget.deadlineAt, signal: budget.signal, maxAttemptsRemaining: maxAttempts - attemptsUsed });
+      // attempts[] holds only failed attempts; the answering provider counts too.
+      attemptsUsed += attempts.length + 1;
       // A later provider answering does not erase the failed attempts before it.
       records.push({ ...record, attempts });
-    } catch (error) { failures.push({ url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] }); }
+    } catch (error) {
+      attemptsUsed += error.attempts?.length || 0;
+      failures.push({ url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] });
+      if (error.code === 'CANCELLED') stopReason = 'cancelled';
+      else if (error.code === 'BUDGET_EXHAUSTED' || attemptsUsed >= maxAttempts) stopReason = 'budget_exhausted';
+      if (stopReason) break;
+    }
+  }
+  const skipped = urls.length - processed;
+  const deduped = deduplicate(records);
+  // Operational status is decided before presentation truncation can drop every diagnostic.
+  let status;
+  if (stopReason === 'cancelled' || budget.cancelled()) status = 'cancelled';
+  else if (stopReason === 'budget_exhausted') status = 'budget_exhausted';
+  else if (!deduped.length && failures.length) status = 'failed';
+  else if (!deduped.length && skipped) status = 'budget_exhausted';
+  else if (failures.length || skipped) status = 'partial';
+  else status = 'complete';
+  const code = status === 'cancelled' ? 'CANCELLED' : status === 'budget_exhausted' ? 'BUDGET_EXHAUSTED' : status === 'failed' ? (failures[0]?.code || 'PROVIDER_UNAVAILABLE') : null;
+  const maxChars = Math.max(0, Number(options.maxChars ?? 12_000) || 0);
+  const base = { records: [], failures: [], truncated: false, omitted: 0, omittedRecords: 0, omittedFailures: 0, skipped, status, code };
+  // Soft floor: below the minimal envelope no valid JSON can satisfy the budget; counts stay accurate.
+  if (serializedBytes(base) > maxChars) {
+    return { ...base, truncated: deduped.length + failures.length + skipped > 0, omitted: deduped.length + failures.length, omittedRecords: deduped.length, omittedFailures: failures.length };
   }
   // failures[] and envelope metadata share the output budget with records: reserve room first.
-  const maxChars = Math.max(0, Number(options.maxChars ?? 12_000) || 0);
-  const failuresCost = failures.reduce((sum, failure) => sum + JSON.stringify(failure).length + 1, 0);
-  const reserve = Math.min(90 + failuresCost, Math.floor(maxChars / 2));
-  const bounded = boundContext(deduplicate(records), { ...options, maxChars: Math.max(0, maxChars - reserve) });
-  const result = { records: bounded.records, failures: [], truncated: bounded.truncated, omitted: bounded.omitted };
+  // The budget measures the emitted indented JSON in UTF-8 bytes (see budget.mjs).
+  const failuresBytes = failures.reduce((sum, failure) => sum + serializedBytes(failure) + 2, 0);
+  const recordAllowance = Math.max(0, maxChars - serializedBytes(base) - failuresBytes);
+  const bounded = boundContext(deduped, { ...options, maxChars: Math.floor(recordAllowance * 0.8) });
+  const result = { records: bounded.records, failures: [], truncated: bounded.truncated, omitted: 0, omittedRecords: 0, omittedFailures: 0, skipped, status, code };
   for (const failure of failures) {
     result.failures.push(failure);
-    if (JSON.stringify(result).length > maxChars) { result.failures.pop(); result.omitted += 1; }
+    if (serializedBytes(result) > maxChars) result.failures.pop();
   }
-  while (result.failures.length && JSON.stringify(result).length > maxChars) { result.failures.pop(); result.omitted += 1; }
-  while (result.records.length && JSON.stringify(result).length > maxChars) { result.records.pop(); result.omitted += 1; }
+  for (;;) {
+    result.omittedRecords = deduped.length - result.records.length;
+    result.omittedFailures = failures.length - result.failures.length;
+    result.omitted = result.omittedRecords + result.omittedFailures;
+    result.truncated = bounded.truncated || result.omitted > 0 || skipped > 0;
+    if (serializedBytes(result) <= maxChars) break;
+    if (result.failures.length) result.failures.pop();
+    else if (result.records.length) result.records.pop();
+    else break; // minimal-envelope soft floor
+  }
   return result;
 }
 
@@ -843,6 +950,9 @@ function parseArgs(argv) {
     else if (arg === '--max-results') options.maxResults = boundedInt(argv[++i], '--max-results');
     else if (arg === '--max-chars') options.maxChars = boundedInt(argv[++i], '--max-chars');
     else if (arg === '--max-age-days') options.maxAgeDays = boundedInt(argv[++i], '--max-age-days');
+    else if (arg === '--deadline-ms') options.deadlineMs = boundedInt(argv[++i], '--deadline-ms');
+    else if (arg === '--max-urls') options.maxUrls = boundedInt(argv[++i], '--max-urls');
+    else if (arg === '--max-attempts') options.maxAttempts = boundedInt(argv[++i], '--max-attempts');
     else if (arg === '--json') options.json = true;
     else if (arg === '--help') options.help = true;
     else throw new Error('unknown option');
@@ -867,9 +977,12 @@ if (entry && (import.meta.url.toLowerCase() === entry.toLowerCase() || import.me
     if (options.help) { console.log('Usage: node skills/pi-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]'); process.exit(0); }
     const result = await collect(urls, options);
     if (options.json) console.log(JSON.stringify(result, null, 2));
-    else for (const record of result.records) console.log(`[${record.provider}] ${record.title}\n${record.citation.url}\n${record.text}\n`);
-    if (!result.records.length && result.failures.length) {
-      const error = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page', UNSUPPORTED_FORMAT: 'unsupported_format' }[result.failures[0].code] || 'provider_unavailable';
+    else {
+      for (const record of result.records) console.log(`[${record.provider}] ${record.title}\n${record.citation.url}\n${record.text}\n`);
+      console.log(`[status] ${result.status} omitted=${result.omitted} omittedRecords=${result.omittedRecords} omittedFailures=${result.omittedFailures} skipped=${result.skipped} truncated=${result.truncated} code=${result.code}`);
+    }
+    if (result.status !== 'complete' && result.status !== 'partial') {
+      const error = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page', UNSUPPORTED_FORMAT: 'unsupported_format' }[result.code] || 'provider_unavailable';
       if (!options.json) console.error(JSON.stringify({ error, failures: result.failures }, null, 2));
       else console.error(JSON.stringify({ error, failures: result.failures }));
       process.exitCode = 1;

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -989,10 +989,10 @@ test('collect keeps a clipped record and a failure together inside the budget', 
     res.end(`<html><head><title>Doc</title></head><body><p>${'word '.repeat(120)}</p></body></html>`);
   });
   try {
-    const result = await collect([`${fixture.url}/doc`, `${fixture.url}/missing`], { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', maxChars: 800 });
+    const result = await collect([`${fixture.url}/doc`, `${fixture.url}/missing`], { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', maxChars: 2000 });
     assert.equal(result.records.length, 1);
     assert.equal(result.failures.length, 1);
-    assert.ok(JSON.stringify(result).length <= 800, `serialized ${JSON.stringify(result).length} exceeds budget`);
+    assert.ok(Buffer.byteLength(JSON.stringify(result, null, 2), 'utf8') <= 2000, 'emitted indented JSON exceeds byte budget');
   } finally {
     await close(fixture.server);
   }
@@ -1003,4 +1003,171 @@ test('boundContext charges JSON escaping against the budget', () => {
   assert.equal(bounded.truncated, true);
   assert.equal(bounded.records.length, 1);
   assert.ok(JSON.stringify(bounded.records[0]).length <= 120, `record serialized ${JSON.stringify(bounded.records[0]).length} exceeds budget`);
+});
+
+// --- Wave 3 / PDS-04 budget module ---
+
+async function budgetFixture() {
+  const state = { hits: 0 };
+  const fixture = await listen((req, res) => {
+    state.hits += 1;
+    if (req.url === '/slow') {
+      setTimeout(() => { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<html><head><title>Slow</title></head><body><p>Slow but real article body text with enough prose to pass extraction gates for testing purposes here.</p></body></html>'); }, 400);
+      return;
+    }
+    if (req.url === '/missing' || req.url === '/missing2') { res.writeHead(404, { 'content-type': 'text/html' }); res.end('<html><head><title>Not found</title></head><body><p>missing</p></body></html>'); return; }
+    if (req.url === '/unicode') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<html><head><title>Caf\u00e9 \u2603</title></head><body><p>${'Caf\u00e9 \u2603 d\u00e9j\u00e0 vu na\u00efve fa\u00e7ade r\u00e9sum\u00e9. '.repeat(12)}</p></body></html>`);
+      return;
+    }
+    if (req.url === '/secrets') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<html><head><title>Doc</title></head><body><p>Header Authorization: Bearer synthetic-token-123 and api_key=syntheticsecret99 plus https://x.test/a%3Ftoken%3Dsyntheticenc99 and password rotation policy prose for practitioners. Payload {"token":"syntheticjson99","message":"hello"} and https://x.test/blob?X-Amz-Signature=syntheticsig99&X-Amz-Credential=AKIASYNTHETIC end.</p></body></html>');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Doc</title></head><body><p>Documentation prose that is long enough to be extracted as article text for this test fixture purpose.</p></body></html>');
+  });
+  return { ...fixture, state, close: () => close(fixture.server) };
+}
+
+test('budget module measures emitted indented JSON in UTF-8 bytes', async () => {
+  const { serializedBytes, createBudget } = await import('../skills/pi-data-search/bin/budget.mjs');
+  const value = { records: [], note: 'caf\u00e9 \u2603' };
+  assert.equal(serializedBytes(value), Buffer.byteLength(JSON.stringify(value, null, 2), 'utf8'));
+  const budget = createBudget({ deadlineMs: 25 });
+  assert.ok(budget.remainingMs() > 0 && budget.remainingMs() <= 25);
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.ok(budget.remainingMs() <= 0);
+  assert.equal(budget.exhausted(), true);
+  assert.equal(createBudget({ deadlineMs: 0 }).exhausted(), true);
+});
+
+test('BUD-01 failed research keeps status failed when every failure is omitted', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const result = await collect([`${fixture.url}/missing`, `${fixture.url}/missing2`], { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', maxChars: 10 });
+    assert.equal(result.status, 'failed');
+    assert.ok(result.code);
+    assert.equal(result.records.length, 0);
+    assert.ok(result.omittedFailures >= 2, `omittedFailures=${result.omittedFailures}`);
+    assert.equal(result.omitted, result.omittedRecords + result.omittedFailures);
+    assert.equal(result.truncated, true);
+  } finally { await fixture.close(); }
+});
+
+test('BUD-01 CLI exits 1 on fully failed research even with tiny budget', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const run = spawnSync(process.execPath, [cli, '--url', `${fixture.url}/missing`, '--json', '--max-chars', '10'], { encoding: 'utf8', env: { ...process.env, RESEARCH_ALLOW_PRIVATE_NETWORK: '1' } });
+    assert.notEqual(run.status, 0, `stdout=${run.stdout} stderr=${run.stderr}`);
+    assert.equal(JSON.parse(run.stdout).status, 'failed');
+    const plain = spawnSync(process.execPath, [cli, '--url', `${fixture.url}/missing`, '--max-chars', '10'], { encoding: 'utf8', env: { ...process.env, RESEARCH_ALLOW_PRIVATE_NETWORK: '1' } });
+    assert.notEqual(plain.status, 0);
+    assert.match(plain.stdout, /\[status\] failed /);
+  } finally { await fixture.close(); }
+});
+
+test('BUD-02 emitted indented JSON fits byte budget with unicode content', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const result = await collect([`${fixture.url}/unicode`], { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', maxChars: 350 });
+    const bytes = Buffer.byteLength(JSON.stringify(result, null, 2), 'utf8');
+    assert.ok(bytes <= 350, `emitted ${bytes} bytes > 350`);
+    assert.equal(result.status, 'complete');
+  } finally { await fixture.close(); }
+});
+
+test('BUD-04 global deadline aborts slow provider and reports budget_exhausted', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const started = Date.now();
+    const result = await collect([`${fixture.url}/slow`], { allowPrivateNetwork: true, timeoutMs: 5000, crawl4aiUrl: '', deadlineMs: 90, maxChars: 4000 });
+    assert.ok(Date.now() - started < 1500, `elapsed ${Date.now() - started}ms`);
+    assert.equal(result.status, 'budget_exhausted');
+    assert.equal(result.records.length, 0);
+  } finally { await fixture.close(); }
+});
+
+test('BUD-04 maxAttempts stops new attempts with accurate skipped count', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const urls = [`${fixture.url}/missing`, `${fixture.url}/missing2`, `${fixture.url}/doc`];
+    const result = await collect(urls, { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', maxAttempts: 1, maxChars: 8000 });
+    assert.ok(result.skipped >= 1, `skipped=${result.skipped}`);
+    assert.equal(result.status, 'budget_exhausted');
+    const zero = await collect(urls, { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', maxAttempts: 0, maxChars: 8000 });
+    assert.equal(zero.status, 'budget_exhausted');
+    assert.equal(zero.skipped, urls.length);
+  } finally { await fixture.close(); }
+});
+
+test('BUD-04 pre-aborted signal reports cancelled without fetching', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const controller = new AbortController();
+    controller.abort();
+    const before = fixture.state.hits;
+    const result = await collect([`${fixture.url}/doc`], { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', signal: controller.signal, maxChars: 4000 });
+    assert.equal(result.status, 'cancelled');
+    assert.equal(result.code, 'CANCELLED');
+    assert.equal(fixture.state.hits, before);
+  } finally { await fixture.close(); }
+});
+
+test('BUD-05 redaction covers bearer text, key assignments and encoded params', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const result = await collect([`${fixture.url}/secrets`], { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', maxChars: 8000 });
+    assert.equal(result.records.length, 1);
+    const joined = `${result.records[0].title} ${result.records[0].text}`;
+    for (const secret of ['synthetic-token-123', 'syntheticsecret99', 'syntheticenc99', 'syntheticjson99', 'syntheticsig99', 'AKIASYNTHETIC']) {
+      assert.ok(!joined.includes(secret), `leaked ${secret}`);
+    }
+    assert.ok(joined.includes('<redacted>'));
+    assert.ok(joined.includes('password rotation'));
+  } finally { await fixture.close(); }
+});
+
+test('long access-denied page is a terminal gate, not evidence', async () => {
+  const fixture = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<html><head><title>Access Denied</title></head><body><p>${'You do not have permission to access this resource on this server. Reference edge errors and request identifiers follow in boilerplate text. '.repeat(6)}</p></body></html>`);
+  });
+  try {
+    await assert.rejects(fetchResearch(`${fixture.url}/denied`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      assert.equal(error.attempts[0].code, 'GATED_DESTINATION');
+      return true;
+    });
+  } finally { await close(fixture.server); }
+});
+
+test('known binary document URL is not escalated to browser providers after HTTP failure', async () => {
+  let crawlHits = 0;
+  const crawl = await listen((req, res) => { crawlHits += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ results: [{ url: 'x', markdown: '# Rendered' }] })); });
+  try {
+    await assert.rejects(fetchResearch('http://127.0.0.1:1/report.pdf', { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token', timeoutMs: 300 }), (error) => {
+      assert.equal(error.code, 'UNSUPPORTED_FORMAT');
+      assert.deepEqual(error.attempts.map((attempt) => attempt.provider), ['http']);
+      return true;
+    });
+    assert.equal(crawlHits, 0);
+  } finally { await close(crawl.server); }
+});
+
+test('empty collect with zero budget reports no truncation', async () => {
+  const result = await collect([], { maxChars: 0 });
+  assert.equal(result.truncated, false);
+  assert.equal(result.omitted, 0);
+  assert.equal(result.status, 'complete');
+});
+
+test('assertPublicDestination rejects credential-bearing URLs', async () => {
+  const { assertPublicDestination } = await import('../skills/pi-data-search/bin/search.mjs');
+  await assert.rejects(assertPublicDestination(new URL('http://alice:synthetic@127.0.0.1:1/x'), { allowPrivateNetwork: true }), (error) => {
+    assert.equal(error.code, 'UNSAFE_DESTINATION');
+    return true;
+  });
 });
