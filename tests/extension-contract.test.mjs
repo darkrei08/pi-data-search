@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readFileSync, existsSync } from 'node:fs';
 
 const extensionSource = readFileSync(new URL('../extensions/research.ts', import.meta.url), 'utf8');
-const projectLocalSource = readFileSync(new URL('../.pi/extensions/research.ts', import.meta.url), 'utf8');
+const projectLocalExists = existsSync(new URL('../.pi/extensions/research.ts', import.meta.url));
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 test('extension registers exactly the three research tools over the shared engine', () => {
@@ -28,11 +28,15 @@ test('extension cannot be turned into a policy bypass by tool arguments', () => 
 test('package manifest publishes the extension with host-provided peers', () => {
   assert.deepEqual(pkg.pi?.extensions, ['./extensions/research.ts']);
   assert.ok(pkg.files.includes('extensions'));
-  assert.equal(pkg.peerDependencies?.typebox, '*');
-  assert.equal(pkg.peerDependencies?.['@earendil-works/pi-coding-agent'], '*');
+  // Ranges anchored to the verified host: pi-coding-agent 1.10.0 bundles
+  // typebox 1.3.27; behavior tests exercise the handlers against that API.
+  assert.equal(pkg.peerDependencies?.typebox, '^1.3.0');
+  assert.equal(pkg.peerDependencies?.['@earendil-works/pi-coding-agent'], '^1.10.0');
   assert.equal(pkg.dependencies?.typebox, undefined);
 });
 
-test('project-local extension re-exports the canonical module', () => {
-  assert.match(projectLocalSource, /from "\.\.\/\.\.\/extensions\/research\.ts"/);
+test('exactly one registration path: no project-local shim duplicating package pi.extensions', () => {
+  // A .pi/extensions shim re-exporting the same module registers the same
+  // tools twice; Pi rejects the duplicate and the tools never load.
+  assert.equal(projectLocalExists, false);
 });

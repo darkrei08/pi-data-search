@@ -36,5 +36,22 @@ discovery/searchQuery suites with loopback fake MCP/article servers.
 Wave 4 smoke (not a corpus run): delegated researcher Pi session,
 `research_search "pi-data-search github"` with operator opt-in →
 `status=complete`, 2 records (`github.com/darkrei08/pi-data-search`,
-`github.com/leing2021/pi-search`). Full corpus execution remains open
-under PDS-08/PDS-09.
+`github.com/leing2021/pi-search`).
+
+Wave 5 engine corpus run (`benchmark --allow-hosted-keyless`, DonSeTch
+localservice at 127.0.0.1:8765, zero paid consumption): **10/10 encoded
+expectations met** under the benchmark's own criteria (queries 1-8:
+`complete`/`partial` with >=1 retrieved record; query 9: failed under
+default policy; query 10: bounded non-complete within 5 s). This does NOT
+by itself verify the stricter per-query expectations in the table above
+(>=2 independent records for query 5, both conflicting citations for
+query 7, specific domains for queries 1-4/8): those remain NOT VERIFIED
+except one spot-check — query 3 returned the official `nodejs.org` v22
+docs record, and gated candidates failed closed as
+`GATED_DESTINATION`. Queries 1-8 landed `partial` (some candidates
+failed retrieval), query 9 `NO_SEARCH_PROVIDER`, query 10
+`BUDGET_EXHAUSTED` at 53 ms. Machine-readable results:
+`docs/benchmark-results.json`.
+Set A (engine) only: Pi Agent (B) and PiWorkflow researcher (C) sets are
+NOT RUN until the upstream capability propagation fix lands
+(pi-extensible-workflows#18).
