@@ -9,7 +9,7 @@ export function serializedBytes(value) {
 export function createBudget(options = {}) {
   const startedAt = performance.now();
   const deadlineMs = Number(options.deadlineMs);
-  const deadlineAt = Number.isFinite(deadlineMs) ? startedAt + Math.max(0, deadlineMs) : null;
+  const deadlineAt = Number.isFinite(options.deadlineAt) ? options.deadlineAt : Number.isFinite(deadlineMs) ? startedAt + Math.max(0, deadlineMs) : null;
   const signal = options.signal instanceof AbortSignal ? options.signal : null;
   return {
     startedAt,

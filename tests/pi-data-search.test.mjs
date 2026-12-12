@@ -1171,3 +1171,215 @@ test('assertPublicDestination rejects credential-bearing URLs', async () => {
     return true;
   });
 });
+
+// --- Wave 3 / PDS-05 discovery adapter + PDS-06 query path ---
+
+async function discoveryFixture(results) {
+  const state = { hits: 0 };
+  const fixture = await listen((req, res) => {
+    state.hits += 1;
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const meta = { ok: true, results, sources: [{ id: 'github', status: 'ok', items: results.length }] };
+      const text = `[meta] ${JSON.stringify(meta)}\n1. HANDLE · Some Title : github · 1 indexes`;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text }] } }));
+    });
+  });
+  return { ...fixture, state, close: () => close(fixture.server) };
+}
+
+test('discover returns validated candidates and backend provenance', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const fixture = await discoveryFixture([
+    { rank: 1, url: 'https://example.test/a', source_type: 'community', handle: 'H1' },
+    { rank: 2, url: 'ftp://example.test/b', source_type: 'community', handle: 'H2' },
+    { rank: 3, url: 'https://user:synthetic@example.test/c', source_type: 'community', handle: 'H3' },
+  ]);
+  try {
+    const result = await discover('some query', { endpoint: `${fixture.url}/mcp`, policy: { allowHostedKeyless: true } });
+    assert.equal(result.status, 'complete');
+    assert.deepEqual(result.candidates.map((c) => c.url), ['https://example.test/a']);
+    assert.equal(result.dropped, 2);
+    assert.deepEqual(result.backends, [{ id: 'github', status: 'ok' }]);
+    assert.equal(result.provider, 'donsetch');
+  } finally { await fixture.close(); }
+});
+
+test('discover rejects empty query and exhausted deadline without fetching', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const fixture = await discoveryFixture([]);
+  try {
+    const bad = await discover('  ', { endpoint: `${fixture.url}/mcp`, policy: { allowHostedKeyless: true } });
+    assert.equal(bad.status, 'failed');
+    assert.equal(bad.code, 'BAD_INPUT');
+    const exhausted = await discover('query', { endpoint: `${fixture.url}/mcp`, deadlineMs: 0, policy: { allowHostedKeyless: true } });
+    assert.equal(exhausted.status, 'budget_exhausted');
+    assert.equal(fixture.state.hits, 0);
+  } finally { await fixture.close(); }
+});
+
+test('provider policy blocks local providers and strict local-only mode', async () => {
+  const { discover, providerStatus } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  assert.equal(providerStatus({}, {}).available, false);
+  assert.equal(providerStatus({ allowHostedKeyless: true }, {}).available, true);
+  assert.equal(providerStatus({ allowHostedKeyless: true, allowLocalProviders: false }, {}).available, false);
+  assert.equal(providerStatus({ allowHostedKeyless: true, strictLocalOnly: true }, {}).available, false);
+  const blocked = await discover('query', { policy: { allowLocalProviders: false } });
+  assert.equal(blocked.code, 'NO_SEARCH_PROVIDER');
+  assert.equal(blocked.status, 'failed');
+});
+
+test('discover normalizes upstream HTTP failures', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const fixture = await listen((req, res) => { res.writeHead(500); res.end('boom'); });
+  try {
+    const result = await discover('query', { endpoint: `${fixture.url}/mcp`, policy: { allowHostedKeyless: true } });
+    assert.equal(result.status, 'failed');
+    assert.equal(result.code, 'PROVIDER_UNAVAILABLE');
+    assert.equal(result.attempts[0].provider, 'donsetch');
+  } finally { await close(fixture.server); }
+});
+
+test('searchQuery goes from query to evidence through one shared budget', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const articles = await listen((req, res) => {
+    if (req.url === '/missing') { res.writeHead(404); res.end('nope'); return; }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Found</title></head><body><p>Documentation prose long enough to be extracted as article evidence for the query pipeline test fixture purpose.</p></body></html>');
+  });
+  const discovery = await discoveryFixture([
+    { rank: 1, url: `${articles.url}/doc`, source_type: 'community', handle: 'H1' },
+    { rank: 2, url: `${articles.url}/missing`, source_type: 'community', handle: 'H2' },
+  ]);
+  try {
+    const result = await searchQuery('some query', { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', allowHostedKeyless: true, endpoint: `${discovery.url}/mcp`, maxChars: 12000 });
+    assert.equal(result.records.length, 1);
+    assert.equal(result.status, 'partial');
+    assert.equal(result.discovery.provider, 'donsetch');
+    assert.equal(result.discovery.candidates.length, 2);
+  } finally { await discovery.close(); await close(articles.server); }
+});
+
+test('searchQuery without discovery candidates reports NO_SEARCH_PROVIDER status', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const result = await searchQuery('some query', { endpoint: 'http://127.0.0.1:1/mcp', timeoutMs: 300, maxChars: 4000 });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.records.length, 0);
+  assert.equal(result.discovery.status, 'failed');
+});
+
+test('searchQuery redacts candidate URLs and fits discovery inside the byte budget', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const articles = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Found</title></head><body><p>Documentation prose long enough to be extracted as article evidence for the query pipeline test fixture purpose.</p></body></html>');
+  });
+  const discovery = await discoveryFixture([
+    { rank: 1, url: `${articles.url}/doc?token=synthetictok99`, source_type: 'community', handle: 'H1' },
+  ]);
+  try {
+    const result = await searchQuery('some query', { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', allowHostedKeyless: true, endpoint: `${discovery.url}/mcp`, maxChars: 600 });
+    const joined = JSON.stringify(result.discovery.candidates);
+    assert.ok(!joined.includes('synthetictok99'), `candidate URL leaked token: ${joined}`);
+    assert.ok(Buffer.byteLength(JSON.stringify(result, null, 2), 'utf8') <= 600, 'emitted JSON exceeds byte budget');
+  } finally { await discovery.close(); await close(articles.server); }
+});
+
+test('searchQuery enforces --max-results on retrieved records', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const articles = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<html><head><title>Doc ${req.url}</title></head><body><p>Documentation prose long enough to be extracted as article evidence for the query pipeline test fixture purpose.</p></body></html>`);
+  });
+  const discovery = await discoveryFixture([
+    { rank: 1, url: `${articles.url}/one`, source_type: 'community', handle: 'H1' },
+    { rank: 2, url: `${articles.url}/two`, source_type: 'community', handle: 'H2' },
+  ]);
+  try {
+    const result = await searchQuery('some query', { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', allowHostedKeyless: true, endpoint: `${discovery.url}/mcp`, maxChars: 12000, maxResults: 1 });
+    assert.equal(result.records.length, 1);
+  } finally { await discovery.close(); await close(articles.server); }
+});
+
+test('discover accepts SSE responses, rejects malformed content, strips fragments', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const policy = { allowHostedKeyless: true };
+  const metaText = (results) => `[meta] ${JSON.stringify({ ok: true, results, sources: [] })}\n1. H1 · Frag Doc : example · 1 indexes`;
+  const sse = await listen((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const payload = { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: metaText([{ rank: 1, url: 'https://example.test/a#access_token=syntheticfrag', source_type: 'x', handle: 'H1' }]) }] } };
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+    });
+  });
+  try {
+    const viaSse = await discover('q', { endpoint: `${sse.url}/mcp`, policy });
+    assert.equal(viaSse.status, 'complete');
+    assert.equal(viaSse.candidates[0].url, 'https://example.test/a');
+    assert.equal(viaSse.candidates[0].title, 'Frag Doc');
+  } finally { await close(sse.server); }
+  const malformed = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [null, { type: 'text', text: 'plain text without meta' }] } }));
+  });
+  try {
+    const bad = await discover('q', { endpoint: `${malformed.url}/mcp`, policy });
+    assert.equal(bad.status, 'failed');
+    assert.equal(bad.code, 'BAD_RESPONSE');
+  } finally { await close(malformed.server); }
+});
+
+test('discover honors caller timeoutMs, caps response size, redacts candidate titles', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const policy = { allowHostedKeyless: true };
+  const slow = await listen((req, res) => {
+    setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); }, 400);
+  });
+  try {
+    const started = Date.now();
+    const timedOut = await discover('q', { endpoint: `${slow.url}/mcp`, policy, timeoutMs: 60 });
+    assert.equal(timedOut.status, 'failed');
+    assert.equal(timedOut.code, 'TIMEOUT');
+    assert.ok(Date.now() - started < 300, `elapsed ${Date.now() - started}ms`);
+  } finally { await close(slow.server); }
+  const big = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'x'.repeat(2_100_000) }] } }));
+  });
+  try {
+    const oversized = await discover('q', { endpoint: `${big.url}/mcp`, policy });
+    assert.equal(oversized.status, 'failed');
+    assert.equal(oversized.code, 'BAD_RESPONSE');
+  } finally { await close(big.server); }
+  const titled = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    const meta = { ok: true, results: [{ rank: 1, url: 'https://example.test/a', source_type: 'x', handle: 'H1' }], sources: [] };
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: `[meta] ${JSON.stringify(meta)}\n1. H1 · leaked token=synthetictok99 here : example · 1 indexes` }] } }));
+  });
+  try {
+    const found = await discover('q', { endpoint: `${titled.url}/mcp`, policy });
+    assert.equal(found.status, 'complete');
+    assert.ok(!found.candidates[0].title.includes('synthetictok99'), `title leaked: ${found.candidates[0].title}`);
+  } finally { await close(titled.server); }
+});
+
+test('searchQuery accounts candidates omitted by maxCandidates', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const articles = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Found</title></head><body><p>Documentation prose long enough to be extracted as article evidence for the query pipeline test fixture purpose.</p></body></html>');
+  });
+  const discovery = await discoveryFixture([
+    { rank: 1, url: `${articles.url}/one`, source_type: 'community', handle: 'H1' },
+    { rank: 2, url: `${articles.url}/two`, source_type: 'community', handle: 'H2' },
+  ]);
+  try {
+    const result = await searchQuery('some query', { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', allowHostedKeyless: true, endpoint: `${discovery.url}/mcp`, maxChars: 12000, maxCandidates: 1 });
+    assert.equal(result.discovery.candidates.length, 1);
+    assert.equal(result.discovery.omittedCandidates, 1);
+  } finally { await discovery.close(); await close(articles.server); }
+});
