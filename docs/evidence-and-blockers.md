@@ -19,7 +19,7 @@ The pinned source evidence records these allowed, non-overlapping surfaces:
 - Scrapling owns resilient direct extraction against anti-bot or fingerprint protection through a configured direct MCP/UI surface; this repository does not invent a standalone endpoint.
 - Scrape_01 owns durable dataset extraction, checkpoints, deduplication, and repair, not general or ad-hoc search.
 
-Only the zero-dependency helper performs automatic fallback: HTTP, then configured Crawl4AI, then opt-in Playwright, once each and in that order. Firecrawl, Lightpanda, BrowserOS, Scrapling, and Scrape_01 remain explicit Pi/MCP/CDP/dataset integration surfaces rather than duplicated helper attempts.
+Only the zero-dependency helper performs automatic fallback: HTTP, then configured Crawl4AI, then opt-in Playwright, once each and in that order. Firecrawl, BrowserOS, Scrapling, and Scrape_01 remain explicit Pi/MCP/CDP/dataset integration surfaces rather than duplicated helper attempts (Lightpanda retired, reference only).
 
 ## Exact checks run
 
