@@ -981,3 +981,26 @@ test('HTTP redirect keeps requested URL provenance beside the final citation', a
     await close(fixture.server);
   }
 });
+
+test('collect keeps a clipped record and a failure together inside the budget', async () => {
+  const fixture = await listen((req, res) => {
+    if (req.url === '/missing') { res.writeHead(503); res.end('unavailable'); return; }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<html><head><title>Doc</title></head><body><p>${'word '.repeat(120)}</p></body></html>`);
+  });
+  try {
+    const result = await collect([`${fixture.url}/doc`, `${fixture.url}/missing`], { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', maxChars: 800 });
+    assert.equal(result.records.length, 1);
+    assert.equal(result.failures.length, 1);
+    assert.ok(JSON.stringify(result).length <= 800, `serialized ${JSON.stringify(result).length} exceeds budget`);
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('boundContext charges JSON escaping against the budget', () => {
+  const bounded = boundContext([{ url: 'https://example.test/1', text: '"'.repeat(200) }], { maxChars: 120 });
+  assert.equal(bounded.truncated, true);
+  assert.equal(bounded.records.length, 1);
+  assert.ok(JSON.stringify(bounded.records[0]).length <= 120, `record serialized ${JSON.stringify(bounded.records[0]).length} exceeds budget`);
+});

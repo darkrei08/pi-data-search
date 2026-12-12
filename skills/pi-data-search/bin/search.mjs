@@ -201,7 +201,7 @@ function redactUrl(value) {
 
 // Provider titles are free text: mask credential parameters in any URL they embed.
 function redactText(value) {
-  const urlsMasked = value.replace(/https?:\/\/[^\s"'<>]+/gi, (candidate) => { try { return redactUrl(candidate); } catch { return candidate; } });
+  const urlsMasked = value.replace(/https?:\/\/[^\s"'<>]+/gi, (candidate) => { try { return redactUrl(candidate); } catch { return candidate.replace(/:\/\/[^/\s"'<>]*@/, '://'); } });
   return urlsMasked.replace(/([?&][A-Za-z0-9_-]*=)[^&\s"'<>]+/g, (match, prefix) => SENSITIVE_PARAMS.has(prefix.slice(1, -1).toLowerCase()) ? `${prefix}<redacted>` : match);
 }
 
@@ -268,6 +268,10 @@ export function deduplicate(records) {
   return [...new Set(byKey.values())];
 }
 
+function serializedLength(value) {
+  return JSON.stringify(String(value)).length - 2;
+}
+
 export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {}) {
   const result = [];
   let remaining = Math.max(0, Number(maxChars) || 0);
@@ -280,7 +284,7 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
     try {
       const skeleton = { ...record, text: '' };
       if (record.title !== undefined) skeleton.title = '';
-      if (record.citation) skeleton.citation = { ...record.citation, title: '' };
+      if (record.citation?.title !== undefined) skeleton.citation = { ...record.citation, title: '' };
       fixedCost = JSON.stringify(skeleton).length;
     } catch {
       fixedCost = Number.MAX_SAFE_INTEGER;
@@ -292,17 +296,32 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
     const hasCitationTitle = typeof record.citation?.title === 'string';
     const rawTitle = hasTitle ? normalizeText(record.title) : hasCitationTitle ? normalizeText(record.citation.title) : '';
     const titleCopies = (hasTitle ? 1 : 0) + (hasCitationTitle ? 1 : 0);
-    const titleClipped = rawTitle.length * titleCopies > remaining;
-    const title = titleClipped ? rawTitle.slice(0, Math.max(0, Math.floor(remaining / Math.max(1, titleCopies)))) : rawTitle;
-    remaining -= title.length * titleCopies;
+    const titleSerialized = serializedLength(rawTitle);
+    const titleClipped = titleSerialized * titleCopies > remaining;
+    let title = rawTitle;
+    if (titleClipped) {
+      const estimate = Math.floor((rawTitle.length * remaining) / Math.max(1, titleSerialized * titleCopies));
+      title = rawTitle.slice(0, Math.max(0, estimate));
+      while (title.length > 0 && serializedLength(title) * titleCopies > remaining) title = title.slice(0, -1);
+    }
+    remaining -= serializedLength(title) * titleCopies;
     const text = normalizeText(record.text);
-    const clipped = text.length > remaining;
-    const nextText = clipped ? (remaining > 0 ? `${text.slice(0, Math.max(0, remaining - 1))}…` : '') : text;
+    const textSerialized = serializedLength(text);
+    const clipped = textSerialized > remaining;
+    let nextText = text;
+    if (clipped) {
+      if (remaining <= 0) nextText = '';
+      else {
+        const estimate = Math.floor((text.length * remaining) / Math.max(1, textSerialized));
+        nextText = `${text.slice(0, Math.max(0, estimate - 1))}…`;
+        while (nextText.length > 1 && serializedLength(nextText) > remaining) nextText = `${nextText.slice(0, -2)}…`;
+      }
+    }
     const bounded = { ...record, text: nextText };
     if (hasTitle) bounded.title = title;
     if (hasCitationTitle) bounded.citation = { ...record.citation, title };
     result.push(bounded);
-    remaining -= nextText.length;
+    remaining -= serializedLength(nextText);
     truncated ||= clipped || titleClipped;
   }
   return { records: result, truncated, omitted: Math.max(0, records.length - result.length) };
@@ -559,11 +578,12 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
 
 function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays, updatedAt = null, requestedUrl = null }) {
   // Every identity field is masked, not only the citation: an empty title falls back to the URL.
-  const canonicalUrl = redactUrl(canonicalizeUrl(url));
+  const rawCanonical = canonicalizeUrl(url);
+  const canonicalUrl = redactUrl(rawCanonical);
   const displayTitle = redactText(normalizeText(title) || canonicalUrl);
   let redirectProvenance = {};
   try {
-    if (requestedUrl && canonicalizeUrl(requestedUrl) !== canonicalUrl) redirectProvenance = { requestedUrl: redactUrl(canonicalizeUrl(requestedUrl)) };
+    if (requestedUrl && canonicalizeUrl(requestedUrl) !== rawCanonical) redirectProvenance = { requestedUrl: redactUrl(canonicalizeUrl(requestedUrl)) };
   } catch { redirectProvenance = {}; }
   return {
     url: canonicalUrl,
@@ -788,9 +808,11 @@ export async function collect(urls, options = {}) {
       records.push({ ...record, attempts });
     } catch (error) { failures.push({ url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] }); }
   }
-  const bounded = boundContext(deduplicate(records), options);
-  // failures[] and envelope metadata share the output budget with records.
+  // failures[] and envelope metadata share the output budget with records: reserve room first.
   const maxChars = Math.max(0, Number(options.maxChars ?? 12_000) || 0);
+  const failuresCost = failures.reduce((sum, failure) => sum + JSON.stringify(failure).length + 1, 0);
+  const reserve = Math.min(90 + failuresCost, Math.floor(maxChars / 2));
+  const bounded = boundContext(deduplicate(records), { ...options, maxChars: Math.max(0, maxChars - reserve) });
   const result = { records: bounded.records, failures: [], truncated: bounded.truncated, omitted: bounded.omitted };
   for (const failure of failures) {
     result.failures.push(failure);
