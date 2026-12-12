@@ -1,0 +1,143 @@
+{
+  "corpus": "docs/benchmark-corpus.md",
+  "total": 10,
+  "passed": 10,
+  "results": [
+    {
+      "n": 1,
+      "kind": "Pi extension API",
+      "query": "pi registerTool extension API TypeBox parameters execute signal",
+      "success": true,
+      "status": "partial",
+      "code": null,
+      "records": 1,
+      "elapsedMs": 7590,
+      "outputBytes": 10809,
+      "duplicates": 0,
+      "attempts": null
+    },
+    {
+      "n": 2,
+      "kind": "GitHub repository state",
+      "query": "darkrei08 pi-data-search pull requests dev",
+      "success": true,
+      "status": "partial",
+      "code": null,
+      "records": 1,
+      "elapsedMs": 5953,
+      "outputBytes": 10865,
+      "duplicates": 0,
+      "attempts": null
+    },
+    {
+      "n": 3,
+      "kind": "Node.js API docs",
+      "query": "node:http request lookup option pinned DNS Node 22 docs",
+      "success": true,
+      "status": "partial",
+      "code": null,
+      "records": 1,
+      "elapsedMs": 7863,
+      "outputBytes": 11131,
+      "duplicates": 0,
+      "attempts": null
+    },
+    {
+      "n": 4,
+      "kind": "Version-specific docs",
+      "query": "TypeBox Type.Object optional integer api documentation",
+      "success": true,
+      "status": "partial",
+      "code": null,
+      "records": 1,
+      "elapsedMs": 5670,
+      "outputBytes": 11231,
+      "duplicates": 0,
+      "attempts": null
+    },
+    {
+      "n": 5,
+      "kind": "Competing libraries",
+      "query": "pi-web-search pi-web-access pi-search pi-web-core comparison",
+      "success": true,
+      "status": "partial",
+      "code": null,
+      "records": 1,
+      "elapsedMs": 5112,
+      "outputBytes": 10979,
+      "duplicates": 0,
+      "attempts": null
+    },
+    {
+      "n": 6,
+      "kind": "Recent changes",
+      "query": "Node.js 22 release notes http latest",
+      "success": true,
+      "status": "partial",
+      "code": null,
+      "records": 1,
+      "elapsedMs": 8705,
+      "outputBytes": 11081,
+      "duplicates": 0,
+      "attempts": null
+    },
+    {
+      "n": 7,
+      "kind": "Conflicting sources",
+      "query": "pi-data-search stars github",
+      "success": true,
+      "status": "partial",
+      "code": null,
+      "records": 1,
+      "elapsedMs": 4052,
+      "outputBytes": 11157,
+      "duplicates": 0,
+      "attempts": null
+    },
+    {
+      "n": 8,
+      "kind": "Italian institutional",
+      "query": "site:agenziaentrate.gov.it fattura elettronica conservazione",
+      "success": true,
+      "status": "partial",
+      "code": null,
+      "records": 1,
+      "elapsedMs": 4800,
+      "outputBytes": 11943,
+      "duplicates": 0,
+      "attempts": null
+    },
+    {
+      "n": 9,
+      "kind": "Unavailable provider",
+      "query": "same query 1 with default policy (no opt-in)",
+      "success": true,
+      "status": "failed",
+      "code": "NO_SEARCH_PROVIDER",
+      "records": 0,
+      "elapsedMs": 0,
+      "outputBytes": 592,
+      "duplicates": 0,
+      "attempts": null
+    },
+    {
+      "n": 10,
+      "kind": "Cancellation",
+      "query": "--deadline-ms 50",
+      "success": true,
+      "status": "budget_exhausted",
+      "code": "BUDGET_EXHAUSTED",
+      "records": 0,
+      "elapsedMs": 53,
+      "outputBytes": 572,
+      "duplicates": 0,
+      "attempts": null
+    }
+  ],
+  "providerPolicy": {
+    "discovery": "donsetch local (127.0.0.1:8765)",
+    "allowHostedKeyless": true,
+    "paidConsumption": 0
+  },
+  "set": "A deterministic engine benchmark (CLI search over shared engine); Pi Agent / PiWorkflow researcher sets NOT RUN in this wave"
+}

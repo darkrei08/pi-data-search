@@ -1,14 +1,15 @@
 #!/usr/bin/env node
 
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { realpathSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { isIP } from 'node:net';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createBudget, serializedBytes } from './budget.mjs';
-import { discover } from './discovery.mjs';
+import { discover, PROVIDER_REGISTRY, providerStatus } from './discovery.mjs';
 import { redactUrl, redactText } from './security.mjs';
 
 export { redactUrl, redactText };
@@ -967,6 +968,7 @@ function parseArgs(argv) {
   let args = argv;
   if (argv[0] === 'search') { options.query = argv[1]; args = argv.slice(2); }
   else if (argv[0] === 'read') { if (argv[1] !== undefined) urls.push(argv[1]); args = argv.slice(2); }
+  else if (['status', 'providers', 'doctor', 'benchmark'].includes(argv[0])) { options.command = argv[0]; args = argv.slice(1); }
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '--url') urls.push(args[++i]);
@@ -979,13 +981,103 @@ function parseArgs(argv) {
     else if (arg === '--deadline-ms') options.deadlineMs = boundedInt(args[++i], '--deadline-ms');
     else if (arg === '--max-urls') options.maxUrls = boundedInt(args[++i], '--max-urls');
     else if (arg === '--max-attempts') options.maxAttempts = boundedInt(args[++i], '--max-attempts');
+    else if (arg === '--corpus') options.corpus = args[++i];
+    else if (arg === '--limit') options.limit = boundedInt(args[++i], '--limit');
     else if (arg === '--json') options.json = true;
     else if (arg === '--help') options.help = true;
     else throw new Error('unknown option');
   }
-  if (!options.help && !urls.length && (options.query === undefined || (typeof options.query === 'string' && !options.query.trim()))) throw new Error('usage: search.mjs search <query> [--json] | read <url> [--json] | --url <http(s)://...> [--url <...>] [--json] | --query <text> [--json]');
+  if (!options.command && !options.help && !urls.length && (options.query === undefined || (typeof options.query === 'string' && !options.query.trim()))) throw new Error('usage: search.mjs search <query> [--json] | read <url> [--json] | status|providers|doctor [--json] | benchmark [--corpus <path>] [--limit <n>] [--json] | --url <http(s)://...> [--url <...>] [--json] | --query <text> [--json]');
   if (options.query !== undefined && urls.length) throw new Error('usage: --query and --url are mutually exclusive');
   return { urls, options };
+}
+
+function providerRows(options) {
+  const policy = { allowHostedKeyless: options.allowHostedKeyless === true };
+  return PROVIDER_REGISTRY.map((provider) => ({
+    id: provider.id,
+    hosting: provider.hosting,
+    paid: provider.paid,
+    hostedKeylessBackends: Boolean(provider.hostedKeylessBackends),
+    endpoint: redactUrl(provider.endpointOf({})),
+    ...providerStatus(policy, {}, provider),
+  }));
+}
+
+function printOperatorResult(result, options, textLines) {
+  if (options.json) console.log(JSON.stringify(result, null, 2));
+  else for (const line of textLines) console.log(line);
+}
+
+async function runDoctor(options) {
+  const rows = [];
+  for (const row of providerRows(options)) {
+    if (!row.available) { rows.push({ ...row, probed: false }); continue; }
+    let reachable = false;
+    let functional = false;
+    try {
+      const response = await fetch(row.endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        signal: AbortSignal.timeout(5000),
+      });
+      reachable = true;
+      const text = await response.text();
+      functional = response.status === 200 && text.includes('"tools"');
+    } catch { /* bounded probe failed: reachable/functional stay false */ }
+    rows.push({ ...row, reachable, functional, probed: true });
+  }
+  return rows;
+}
+
+function parseCorpus(text) {
+  const rows = [];
+  for (const line of text.split('\n')) {
+    const match = line.match(/^\|\s*(\d+)\s*\|([^|]+)\|([^|]+)\|/);
+    if (!match) continue;
+    const query = match[3].match(/`([^`]+)`/)?.[1] ?? match[3].trim();
+    rows.push({ n: Number(match[1]), kind: match[2].trim(), query });
+  }
+  return rows;
+}
+
+async function runBenchmark(options) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  const corpusPath = options.corpus ?? join(root, 'docs', 'benchmark-corpus.md');
+  const rows = parseCorpus(readFileSync(corpusPath, 'utf8'));
+  const selected = options.limit ? rows.slice(0, options.limit) : rows;
+  const results = [];
+  for (const row of selected) {
+    const unavailable = /unavailable/i.test(row.kind);
+    const cancellation = /cancellation/i.test(row.kind);
+    const startedAt = performance.now();
+    let bundle = null;
+    let thrown = null;
+    try {
+      bundle = await searchQuery(row.query, {
+        ...options,
+        allowHostedKeyless: unavailable ? false : options.allowHostedKeyless,
+        deadlineMs: cancellation ? 50 : options.deadlineMs,
+      });
+    } catch (error) { thrown = error; }
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    const status = bundle?.status ?? 'failed';
+    const code = bundle?.code ?? thrown?.code ?? null;
+    const records = bundle?.records?.length ?? 0;
+    let success;
+    if (unavailable) success = status === 'failed';
+    else if (cancellation) success = elapsedMs < 5000 && status !== 'complete';
+    else success = (status === 'complete' || status === 'partial') && records >= 1;
+    results.push({
+      n: row.n, kind: row.kind, query: row.query, success,
+      status, code, records, elapsedMs,
+      outputBytes: bundle ? serializedBytes(bundle) : 0,
+      duplicates: bundle?.discovery?.duplicates ?? null,
+      attempts: bundle?.details?.budget?.attemptsUsed ?? null,
+    });
+  }
+  return { corpus: corpusPath, total: results.length, passed: results.filter((r) => r.success).length, results };
 }
 
 // Resolve symlinks: an installed npm bin is a symlink, and argv[1] keeps that path
@@ -1002,6 +1094,29 @@ if (entry && (import.meta.url.toLowerCase() === entry.toLowerCase() || import.me
   try {
     const { urls, options } = parseArgs(process.argv.slice(2));
     if (options.help) { console.log('Usage: node skills/pi-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]'); process.exit(0); }
+    if (options.command === 'status') {
+      const providers = providerRows(options).map(({ provider, state, configured, allowed, reachable, functional }) => ({ provider, state, configured, allowed, reachable, functional }));
+      const status = providers.some((p) => p.state === 'configured') ? 'configured' : 'discovery_unconfigured';
+      printOperatorResult({ status, providers }, options, [`[status] ${status}`, ...providers.map((p) => `[provider] ${p.provider} state=${p.state} configured=${p.configured} allowed=${p.allowed} reachable=${p.reachable} functional=${p.functional}`)]);
+      process.exit(0);
+    }
+    if (options.command === 'providers') {
+      const providers = providerRows(options);
+      printOperatorResult({ providers }, options, providers.map((p) => `[provider] ${p.id} hosting=${p.hosting} paid=${p.paid} state=${p.state} endpoint=${p.endpoint} reason=${p.reason ?? ''}`));
+      process.exit(0);
+    }
+    if (options.command === 'doctor') {
+      const providers = await runDoctor(options);
+      const healthy = providers.some((p) => p.functional);
+      printOperatorResult({ providers }, options, providers.map((p) => `[doctor] ${p.id} state=${p.state} probed=${p.probed} reachable=${p.reachable} functional=${p.functional}`));
+      process.exitCode = providers.length && providers.every((p) => p.state !== 'configured' || p.functional) ? 0 : 1;
+      process.exit(process.exitCode);
+    }
+    if (options.command === 'benchmark') {
+      const report = await runBenchmark(options);
+      printOperatorResult(report, options, [`[benchmark] ${report.passed}/${report.total} expectations met`, ...report.results.map((r) => `[benchmark] #${r.n} ${r.success ? 'PASS' : 'FAIL'} status=${r.status} code=${r.code ?? 'none'} records=${r.records} elapsedMs=${r.elapsedMs} outputBytes=${r.outputBytes}`)]);
+      process.exit(report.passed === report.total ? 0 : 1);
+    }
     const result = options.query !== undefined ? await searchQuery(options.query, options) : await collect(urls, options);
     if (options.json) console.log(JSON.stringify(result, null, 2));
     else {
