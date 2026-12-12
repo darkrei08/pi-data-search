@@ -11,7 +11,7 @@ const skill = read('../skills/pi-data-search/SKILL.md');
 const providers = read('../skills/pi-data-search/references/providers.md');
 
 test('routing contract is versioned and names both owners', () => {
-  assert.match(contract, /Contract version: 1\.0\.0/);
+  assert.match(contract, /Contract version: 1\.1\.0/);
   assert.match(contract, /pi-data-search \(skill\)/);
   assert.match(contract, /data-research-stack/);
 });
@@ -32,10 +32,10 @@ test('stop codes stay aligned between contract and code', () => {
 });
 
 test('evidence schema fields stay documented together', () => {
-  for (const field of ['records[]', 'failures[]', 'truncated', 'omitted', 'freshness', 'retrieval', 'citation', 'attempts[]']) {
+  for (const field of ['records[]', 'failures[]', 'truncated', 'omitted', 'omittedRecords', 'omittedFailures', 'skipped', 'status', 'freshness', 'retrieval', 'citation', 'attempts[]']) {
     assert.ok(contract.includes(field), `${field} missing from contract schema`);
   }
-  for (const field of ['records', 'failures', 'truncated', 'omitted', 'citation', 'freshness']) {
+  for (const field of ['records', 'failures', 'truncated', 'omitted', 'omittedRecords', 'omittedFailures', 'skipped', 'status', 'code', 'citation', 'freshness']) {
     assert.ok(skill.includes(field), `${field} missing from skill output contract`);
   }
 });

@@ -1,6 +1,6 @@
 # Routing contract
 
-Contract version: 1.0.0
+Contract version: 1.1.0
 Verified: 2026-12-10 against pi-data-search `dev@2001f89` and data-research-stack remote `dev@b6c9744` (the companion checkout also carries five unrelated local `access`/ssh commits on top; they were inspected and left untouched).
 
 This document is the single authoritative routing contract shared by both repositories. It distinguishes the contract norm (what both implementations must satisfy) from current data-research-stack behavior, where they differ. The standalone repository must keep working without Docker and without a data-research-stack checkout; the stack must keep owning deployment. Neither repository gains a runtime dependency on the other.
@@ -61,7 +61,7 @@ Current conformance:
 
 | Control | Standalone helper | Data Research Stack seam at `b6c9744` | Status |
 | --- | --- | --- | --- |
-| Public destination validation | All helper-owned requests; every DNS answer checked | Bladebro preflight validates and fails closed on any non-public answer; DonSeTch checks only the http(s) scheme; Obscura has an internal private-network guard with an allow flag; plain/AnyDoc/Crawl4AI paths do not validate the target | GAP: T06.2-DRS1 |
+| Public destination validation | All helper-owned requests except operator-configured Crawl4AI/Playwright endpoints, which are trusted endpoints allowed private addresses on their own origin only and never for the target document; the exported API's `allowPrivateNetwork` is an explicit caller option used by tests and trusted endpoints, and no CLI flag or environment variable enables it; every DNS answer checked | Bladebro preflight validates and fails closed on any non-public answer; DonSeTch checks only the http(s) scheme; Obscura has an internal private-network guard with an allow flag; plain/AnyDoc/Crawl4AI paths do not validate the target | GAP: T06.2-DRS1 |
 | Pinned DNS (no TOCTOU) | `node:http(s)` lookup pinned to validated addresses, Host/SNI/cert tied to hostname | Bladebro preflight pins; plain `fetch` does not | GAP (T06.2-DRS1) |
 | Redirects | Per-hop revalidation, 5 hops, no https downgrade, provider endpoints same-origin only | Bladebro resolves and revalidates per hop; other paths use fetch/provider defaults | GAP (follow-up) |
 | Gated/challenge stop | Yes (`GATED_DESTINATION`, `CHALLENGE_PAGE`) | Gated stops plain/Crawl4AI only; no 200 login/challenge classification | PARTIAL (T06.5) |
@@ -74,14 +74,18 @@ Residual boundary, both repositories: when a provider (DonSeTch engine, Crawl4AI
 
 ## Evidence schema v1
 
-Helper output (JSON): `records[]`, `failures[]`, `truncated`, `omitted`.
+Helper output (JSON): `records[]`, `failures[]`, `truncated`, `omitted`, `omittedRecords`, `omittedFailures`, `skipped`, `status`, `code`.
+
+`status` is decided before output truncation and is one of `complete`, `partial`, `failed`, `cancelled`, `budget_exhausted`. `code` is null on `complete`/`partial`; otherwise `CANCELLED`, `BUDGET_EXHAUSTED`, or the first failure code that made the run `failed`. `skipped` counts URLs never attempted because a budget stopped the run.
 
 Record fields: `url`, `title`, `text`, `provider`, `providers[]`, `sourceType`, `retrievedAt`, `freshness {status, ageDays}`, `retrieval {at, ageDays}`, `citation {url, title, retrievedAt}`, `attempts[]` (failed attempts before the answering provider; empty for a first-attempt success), `duplicateUrls[]` (aliases that resolve to this record).
 
 Rules:
 
 - `freshness` describes the source publication/update date only. `retrieval` is separate: a recent retrieval never makes a source look recently published.
-- The output budget counts record and citation URLs, duplicate URLs, serialized attempts, both title copies and text. `truncated` means text was clipped to fit that budget (title-only clipping does not set it); `omitted` counts records not returned. They are independent.
+- The output budget counts record and citation URLs, duplicate URLs, serialized attempts, both title copies and text. `truncated` is set when text or a title was clipped to fit that budget, or when any record, failure, or URL was omitted/skipped. `omittedRecords` and `omittedFailures` count what presentation truncation dropped from each array; `omitted` is their sum. All three stay accurate even when the retained arrays are empty.
+- Two semantics changed in 1.1.0 and are versioned here, not silently redefined: title-only clipping now sets `truncated`, and `omitted` now includes omitted failures in addition to omitted records (the additive counters spell out both). The budget is enforced on the emitted indented JSON measured in UTF-8 bytes (`--max-chars`); below the minimal envelope size the budget is a soft floor: a valid minimal envelope is emitted with accurate counts instead of invalid JSON.
+- Runtime budgets are shared across the whole run: `deadlineMs` (monotonic overall deadline propagated to DNS, HTTP and provider adapters), `maxUrls` (URLs attempted), and `maxAttempts` (provider attempts). No new attempt starts after exhaustion. Exhaustion or cancellation keeps partial records and reports `budget_exhausted`/`cancelled`; the CLI exits non-zero for `failed`, `budget_exhausted`, and `cancelled` based on `status`, never on post-truncation array lengths.
 - Changes are additive within v1. Removing or renaming a field requires a new contract major version.
 
 ## Budgets (defaults)
@@ -94,6 +98,7 @@ Rules:
 | Redirect hops | 5 | 5 (Bladebro) |
 | Accept threshold | structural classification; no fixed char gate | `minChars` 200 plus DonSeTch verdicts |
 | Output | 20 records / 12,000 chars (`--max-results`, `--max-chars`) | adapter-bounded items |
+| Runtime | overall deadline (`--deadline-ms`), attempted URLs (`--max-urls`), provider attempts (`--max-attempts`); unlimited by default | seam timeout only (gap) |
 
 ## Drift detection
 
