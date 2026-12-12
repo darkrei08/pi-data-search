@@ -1,14 +1,14 @@
 # pi-data-search
 
-Standalone reusable Data Search Pi skill with a zero-dependency Node.js evidence helper.
+Pi Data Search skill with a zero-dependency Node.js evidence helper.
 
-This repository owns the reusable skill, helper, tests, and documentation. The [Data Research Stack](https://github.com/darkrei08/data-research-stack) owns service deployment, provider infrastructure, and stack-specific evidence. This repository does not include stack services, credentials, browser profiles, compose files, or data volumes.
+`pi-data-search` is this project: skill, helper, tests, documentation, and the routing contract in `docs/routing-contract.md` live here. It does not include credentials, browser profiles, compose files, or data volumes; provider deployments run under operator configuration.
 
 ## Architecture
 
 ![pi-data-search architecture: research request, one route owner, search.mjs helper chain HTTP then Crawl4AI then opt-in Playwright, explicit Pi routes, bounded cited evidence JSON](docs/archify/pi-data-search.svg)
 
-The helper's only automatic chain is HTTP → configured Crawl4AI → opt-in Playwright, once per provider. Firecrawl, Lightpanda, BrowserOS, Scrapling, and Scrape_01 are explicit Pi routes, never helper fallbacks. *BrowserOS authenticated sessions require explicit human authorization.
+The helper's only automatic chain is HTTP → configured Crawl4AI → opt-in Playwright (deprecated in contract v1, compat only), once per provider. Firecrawl, BrowserOS, Scrapling, and Scrape_01 are explicit Pi routes, never helper fallbacks; Lightpanda is retired in contract v1 (reference only). *BrowserOS authenticated sessions require explicit human authorization.
 
 ## Install
 
@@ -51,7 +51,7 @@ For a known public URL, the helper attempts direct HTTP first. Configure the opt
 | `PLAYWRIGHT_URL` | unset | Full Playwright scrape endpoint |
 | `RESEARCH_ENABLE_PLAYWRIGHT` | unset | Must be `1` to enable the last fallback |
 
-Firecrawl MCP, Lightpanda, and BrowserOS are Pi integrations documented in [`providers.md`](skills/pi-data-search/references/providers.md), not additional standalone services. BrowserOS authenticated use always requires explicit human authorization.
+Firecrawl MCP, BrowserOS, and Lightpanda (retired, reference only) are Pi integrations documented in [`providers.md`](skills/pi-data-search/references/providers.md), not additional standalone services. BrowserOS authenticated use always requires explicit human authorization.
 
 ## Skill behavior
 

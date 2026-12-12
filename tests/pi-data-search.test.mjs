@@ -53,7 +53,8 @@ test('provider matrix is complete and has no duplicate automatic attempts', () =
     [['HTTP', 'automatic: first'], ['Crawl4AI', 'automatic: second'], ['Playwright', 'automatic: final (opt-in)']],
   );
   assert.equal(new Set(rows.filter((row) => row[5].startsWith('automatic:')).map((row) => row[0])).size, 3);
-  assert.deepEqual(rows.filter((row) => row[5] === 'explicit only').map((row) => row[0]), ['Firecrawl', 'Lightpanda', 'BrowserOS', 'Scrapling', 'Scrape_01']);
+  assert.deepEqual(rows.filter((row) => row[5] === 'explicit only').map((row) => row[0]), ['Firecrawl', 'BrowserOS', 'Scrapling', 'Scrape_01']);
+  assert.equal(rows.find((row) => row[0] === 'Lightpanda')[5], 'reference only — never select');
   assert.match(skillText, /The helper's only automatic fallback is `HTTP -> configured Crawl4AI -> opt-in Playwright`, once per provider and in that order\./);
   assert.match(providerReferenceText, /Route selection is need-based, not a provider fan-out\./);
 });
