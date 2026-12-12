@@ -29,7 +29,17 @@ Residual boundary: when Crawl4AI, Playwright or another provider fetches the tar
 
 - HTTP: a 2xx body is classified before it becomes evidence. Empty bodies, binary documents (content type or magic bytes), JavaScript shells and JSON error envelopes are not evidence; a login wall or challenge page is a gate and stops the chain. A short page with readable text is accepted: length alone never rejects content.
 - Crawl4AI: `results[]` entries must be successful and belong to the requested URL; `markdown` may be a string or the `/crawl` object (`raw_markdown`, `fit_markdown`, ...), which is normalized to text instead of `[object Object]`. Empty or mismatched results are rejected. URL matching is exact after canonicalization (fragment, tracking parameters and userinfo removed): a result for a post-redirect URL or one carrying extra non-tracking parameters is reported as `URL_MISMATCH` instead of being guessed.
-- The standalone helper does not call Crawl4AI `/md` and has no DonSeTch adapter; those seams are owned per the contract in `docs/routing-contract.md` (T06), not by this helper.
+- The standalone helper does not call Crawl4AI `/md`; discovery is a separate bounded step (below), never a retrieval fallback.
+
+## Discovery (PDS-05/PDS-06)
+
+`search.mjs --query <text>` runs discovery first, then retrieves the candidates through the same helper budget. Candidates are **not evidence**: only retrieved records are.
+
+- DonSeTch adapter (`bin/discovery.mjs`): talks MCP `web_search` to the existing local service (`DONSETCH_ENDPOINT`, or `http://127.0.0.1:${DONSETCH_PORT:-8765}/mcp`). No second instance is installed and no AGPL code is vendored; the service stays in the companion stack.
+- Classification is explicit: the service is a **local service**, but its answering backends are **remote keyless indexes** (for example `github`, `stackexchange`). Local does not mean local-only, and keyless does not mean no external query is sent. Backend statuses from the provider meta block are reported per run in `discovery.backends[]`.
+- Policy (`createPolicy`, defaults): `allowPaidProviders: false`, `allowHostedKeyless: false`, `allowLocalProviders: true`, `allowAuthenticatedBrowser: false`, `strictLocalOnly: false`. Paid providers and any provider with remote keyless backends — including DonSeTch — are blocked by default; enable DonSeTch explicitly with `--allow-hosted-keyless` or `RESEARCH_ALLOW_HOSTED_KEYLESS=1` after accepting that queries go to remote keyless indexes. `strictLocalOnly: true` blocks keyless-backend providers even when hosted keyless is allowed. When no provider is available under the policy the result is `status: failed` with `code: NO_SEARCH_PROVIDER` — never a silent fallback to another owner.
+- Candidate URLs are validated before retrieval (`http(s)` only, no embedded credentials); invalid candidates are counted in `discovery.dropped`. Discovery shares the run budget (deadline, signal) with retrieval; `--max-candidates` bounds the candidate list (default 10, max 20).
+- `--query` and `--url` are mutually exclusive.
 
 ## Evidence sources
 

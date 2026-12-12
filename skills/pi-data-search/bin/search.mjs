@@ -8,6 +8,7 @@ import * as https from 'node:https';
 import { isIP } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { createBudget, serializedBytes } from './budget.mjs';
+import { discover } from './discovery.mjs';
 
 const DEFAULT_MAX_BYTES = 2_000_000;
 const DEFAULT_TIMEOUT_MS = 10_000;
@@ -197,7 +198,7 @@ export function canonicalizeUrl(value) {
   return url.toString();
 }
 
-function redactUrl(value) {
+export function redactUrl(value) {
   const url = new URL(value);
   url.username = '';
   url.password = '';
@@ -930,6 +931,40 @@ export async function collect(urls, options = {}) {
   return result;
 }
 
+// PDS-06 minimal query path: discover candidates, then retrieve them under the
+// same budget object (shared deadline/signal). Candidates are not evidence.
+export async function searchQuery(query, options = {}) {
+  const budget = createBudget(options);
+  const maxCandidates = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates > 0 ? Math.min(options.maxCandidates, 20) : 10;
+  const maxChars = Math.max(0, Number(options.maxChars ?? 12_000) || 0);
+  const policy = options.policy ?? (options.allowHostedKeyless === true || process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === '1' ? { allowHostedKeyless: true } : {});
+  const found = await discover(query, { ...options, budget, maxCandidates, policy });
+  const candidates = found.candidates.slice(0, maxCandidates);
+  // Published candidates are redacted like record URLs; retrieval uses the originals.
+  const published = candidates.map((candidate) => ({ ...candidate, url: redactUrl(candidate.url) }));
+  const discovery = { provider: found.provider, status: found.status, code: found.code, attempts: found.attempts, backends: found.backends, dropped: found.dropped, omittedCandidates: 0, candidates: published };
+  // The byte budget covers the whole emitted object, discovery included.
+  const fitDiscovery = (result) => {
+    while (serializedBytes(result) > maxChars) {
+      if (result.discovery.candidates.length) { result.discovery.candidates.pop(); result.discovery.omittedCandidates += 1; }
+      else if (result.discovery.backends.length) result.discovery.backends.pop();
+      else if (result.discovery.attempts.length > 1) result.discovery.attempts.pop();
+      else break;
+      result.truncated = true;
+    }
+    return result;
+  };
+  if (!candidates.length) {
+    const status = found.status === 'cancelled' || found.status === 'budget_exhausted' ? found.status : 'failed';
+    return fitDiscovery({
+      records: [], failures: [], truncated: found.dropped > 0, omitted: 0, omittedRecords: 0, omittedFailures: 0,
+      skipped: 0, status, code: found.code || 'NO_SEARCH_PROVIDER', discovery,
+    });
+  }
+  const result = await collect(candidates.map((candidate) => candidate.url), { ...options, deadlineAt: budget.deadlineAt, signal: budget.signal });
+  return fitDiscovery({ ...result, discovery });
+}
+
 function boundedInt(value, flag) {
   const number = Number(value);
   if (!Number.isSafeInteger(number) || number < 0) throw new Error(`${flag} expects a non-negative integer`);
@@ -947,6 +982,9 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--url') urls.push(argv[++i]);
+    else if (arg === '--query') options.query = argv[++i];
+    else if (arg === '--max-candidates') options.maxCandidates = boundedInt(argv[++i], '--max-candidates');
+    else if (arg === '--allow-hosted-keyless') options.allowHostedKeyless = true;
     else if (arg === '--max-results') options.maxResults = boundedInt(argv[++i], '--max-results');
     else if (arg === '--max-chars') options.maxChars = boundedInt(argv[++i], '--max-chars');
     else if (arg === '--max-age-days') options.maxAgeDays = boundedInt(argv[++i], '--max-age-days');
@@ -957,7 +995,8 @@ function parseArgs(argv) {
     else if (arg === '--help') options.help = true;
     else throw new Error('unknown option');
   }
-  if (!options.help && !urls.length) throw new Error('usage: search.mjs --url <http(s)://...> [--url <...>] [--json]');
+  if (!options.help && !urls.length && options.query === undefined) throw new Error('usage: search.mjs --url <http(s)://...> [--url <...>] [--json] | --query <text> [--json]');
+  if (options.query !== undefined && urls.length) throw new Error('usage: --query and --url are mutually exclusive');
   return { urls, options };
 }
 
@@ -975,10 +1014,11 @@ if (entry && (import.meta.url.toLowerCase() === entry.toLowerCase() || import.me
   try {
     const { urls, options } = parseArgs(process.argv.slice(2));
     if (options.help) { console.log('Usage: node skills/pi-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]'); process.exit(0); }
-    const result = await collect(urls, options);
+    const result = options.query !== undefined ? await searchQuery(options.query, options) : await collect(urls, options);
     if (options.json) console.log(JSON.stringify(result, null, 2));
     else {
       for (const record of result.records) console.log(`[${record.provider}] ${record.title}\n${record.citation.url}\n${record.text}\n`);
+      if (result.discovery) console.log(`[discovery] ${result.discovery.provider} ${result.discovery.status} candidates=${result.discovery.candidates.length} dropped=${result.discovery.dropped}`);
       console.log(`[status] ${result.status} omitted=${result.omitted} omittedRecords=${result.omittedRecords} omittedFailures=${result.omittedFailures} skipped=${result.skipped} truncated=${result.truncated} code=${result.code}`);
     }
     if (result.status !== 'complete' && result.status !== 'partial') {
