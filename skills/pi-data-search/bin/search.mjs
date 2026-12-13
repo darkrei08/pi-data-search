@@ -881,32 +881,47 @@ export async function collect(urls, options = {}) {
   const budget = options.budget ?? createBudget(options);
   const maxAttempts = budget.maxAttempts;
   const maxUrls = Number.isSafeInteger(options.maxUrls) && options.maxUrls >= 0 ? options.maxUrls : urls.length;
-  const records = [];
-  const failures = [];
+  // Bounded worker pool (#10): default 1 = sequential, contract-identical.
+  // Outcomes are stored by input index so records/failures order never depends
+  // on completion order. Attempts accounting is updated synchronously on settle;
+  // in-flight calls may cumulatively overshoot maxAttempts by at most
+  // concurrency-1 (each call still gates itself by maxAttemptsRemaining).
+  const concurrency = Number.isSafeInteger(options.concurrency) ? Math.min(16, Math.max(1, options.concurrency)) : 1;
+  const outcomes = new Array(urls.length);
   const pinnedAddressCache = new Map();
   let attemptsUsed = budget.attemptsUsed;
   let processed = 0;
+  let nextIndex = 0;
   let stopReason = null;
-  for (const url of urls) {
-    if (budget.cancelled()) { stopReason = 'cancelled'; break; }
-    if (processed >= maxUrls || attemptsUsed >= maxAttempts || budget.exhausted()) { stopReason = 'budget_exhausted'; break; }
-    processed += 1;
-    try {
-      const { record, attempts } = await fetchResearch(url, { ...options, budget, pinnedAddressCache, deadlineAt: budget.deadlineAt, signal: budget.signal, maxAttemptsRemaining: maxAttempts - attemptsUsed });
-      // attempts[] holds only failed attempts; the answering provider counts too.
-      attemptsUsed += attempts.length + 1;
-      budget.attemptsUsed = attemptsUsed;
-      // A later provider answering does not erase the failed attempts before it.
-      records.push({ ...record, attempts });
-    } catch (error) {
-      attemptsUsed += error.attempts?.length || 0;
-      budget.attemptsUsed = attemptsUsed;
-      failures.push({ url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] });
-      if (error.code === 'CANCELLED') stopReason = 'cancelled';
-      else if (error.code === 'BUDGET_EXHAUSTED' || attemptsUsed >= maxAttempts) stopReason = 'budget_exhausted';
-      if (stopReason) break;
+  const worker = async () => {
+    for (;;) {
+      if (nextIndex >= urls.length) return;
+      if (budget.cancelled()) { stopReason ??= 'cancelled'; return; }
+      if (stopReason) return;
+      if (processed >= maxUrls || attemptsUsed >= maxAttempts || budget.exhausted()) { stopReason ??= 'budget_exhausted'; return; }
+      const index = nextIndex++;
+      processed += 1;
+      const url = urls[index];
+      try {
+        const { record, attempts } = await fetchResearch(url, { ...options, budget, pinnedAddressCache, deadlineAt: budget.deadlineAt, signal: budget.signal, maxAttemptsRemaining: maxAttempts - attemptsUsed });
+        // attempts[] holds only failed attempts; the answering provider counts too.
+        attemptsUsed += attempts.length + 1;
+        budget.attemptsUsed = attemptsUsed;
+        // A later provider answering does not erase the failed attempts before it.
+        outcomes[index] = { record: { ...record, attempts } };
+      } catch (error) {
+        attemptsUsed += error.attempts?.length || 0;
+        budget.attemptsUsed = attemptsUsed;
+        outcomes[index] = { failure: { url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] } };
+        if (error.code === 'CANCELLED') stopReason ??= 'cancelled';
+        else if (error.code === 'BUDGET_EXHAUSTED' || attemptsUsed >= maxAttempts) stopReason ??= 'budget_exhausted';
+        if (stopReason) return;
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, urls.length)) }, () => worker()));
+  const records = outcomes.filter((o) => o?.record).map((o) => o.record);
+  const failures = outcomes.filter((o) => o?.failure).map((o) => o.failure);
   const skipped = urls.length - processed;
   const deduped = rankRecords(deduplicate(records), options.query);
   // Operational status is decided before presentation truncation can drop every diagnostic.
