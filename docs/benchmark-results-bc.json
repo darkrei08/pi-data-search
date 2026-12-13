@@ -1,0 +1,190 @@
+{
+  "generatedAt": "2026-12-13",
+  "commit": "b84df2d (dev) + docs/wave5-session-results",
+  "sets": {
+    "A_raw_bundles_rerun": {
+      "method": "CLI engine search --allow-hosted-keyless --json, raw stdout in /tmp/corpusA/q1..q8",
+      "queries": {
+        "1": {
+          "status": "partial",
+          "records": [
+            "https://docs.pi.dev/latest/extensions"
+          ]
+        },
+        "2": {
+          "status": "partial",
+          "records": [
+            "https://github.com/darkrei08/pi-data-search"
+          ]
+        },
+        "3": {
+          "status": "partial",
+          "records": [
+            "https://nodejs.org/docs/v22.23.1/api/http.html"
+          ]
+        },
+        "4": {
+          "status": "partial",
+          "records": [
+            "https://github.com/sinclairzx81/typebox/"
+          ]
+        },
+        "5": {
+          "status": "partial",
+          "records": [
+            "https://github.com/Curio-Data/pi-intelli-search/blob/main/docs/COMPARISON.md"
+          ]
+        },
+        "6": {
+          "status": "partial",
+          "records": [
+            "https://nodejs.org/en/blog/release/v22.24.0"
+          ]
+        },
+        "7": {
+          "status": "partial",
+          "records": [
+            "https://github.com/mateusdcc/pi-gpt-search"
+          ]
+        },
+        "8": {
+          "status": "partial",
+          "records": [
+            "https://www.agenziaentrate.gov.it/portale/aree-tematiche/fatturazione-elettronica/guida-fatturazione-elettronica/i-servizi-dell-agenzia-fe/servizio-conservazione-elettronica"
+          ]
+        }
+      }
+    },
+    "B_pi_agent_dedicated_session": {
+      "method": "Herdr pane wave5-parent4 (interactive Pi session, research_* direct) calling research_search itself, maxCandidates=5; model-mediated compact reporting",
+      "queries": {
+        "1": {
+          "status": "budget_exhausted",
+          "code": "BUDGET_EXHAUSTED",
+          "records": [
+            "https://docs.pi.dev/latest/extensions"
+          ],
+          "failures": 1
+        },
+        "2": {
+          "status": "complete",
+          "records": [
+            "https://github.com/darkrei08/pi-data-search",
+            "https://www.skills.sh/darkrei08/pi-data-search"
+          ],
+          "failures": 0
+        },
+        "3": {
+          "status": "partial",
+          "records": [
+            "https://nodejs.org/docs/v22.23.1/api/http.html"
+          ],
+          "failures": 2
+        },
+        "4": {
+          "status": "partial",
+          "records": [
+            "https://github.com/sinclairzx81/typebox/"
+          ],
+          "failures": 2
+        },
+        "5": {
+          "status": "partial",
+          "records": [
+            "https://github.com/nicobailon/pi-web-access"
+          ],
+          "failures": 2
+        },
+        "6": {
+          "status": "budget_exhausted",
+          "code": "BUDGET_EXHAUSTED",
+          "records": [
+            "https://nodejs.org/en/blog/release/v22.24.0"
+          ],
+          "failures": 2
+        },
+        "7": {
+          "status": "complete",
+          "records": [
+            "https://github.com/darkrei08/pi-data-search"
+          ],
+          "failures": 0
+        },
+        "8": {
+          "status": "budget_exhausted",
+          "code": "BUDGET_EXHAUSTED",
+          "records": [
+            "https://www.agenziaentrate.gov.it/portale/aree-tematiche/fatturazione-elettronica/guida-fatturazione-elettronica/come-predisporre-inviare-ricevere-fe/come-si-conservano-fe",
+            "https://www.agenziaentrate.gov.it/portale/aree-tematiche/fatturazione-elettronica/guida-fatturazione-elettronica/i-servizi-dell-agenzia-fe/servizio-conservazione-elettronica"
+          ],
+          "failures": 1
+        }
+      }
+    },
+    "C_piworkflow_researcher": {
+      "method": "PiWorkflow researcher children (herdr transport) across runs 87876b50, 3587bedf, f3778b16; first two runs children lacked reliable registration without fresh-parent shim selector (TOOL_NOT_REGISTERED intermittent); third run from warm parent4 completed all remaining queries",
+      "queries": {
+        "1": {
+          "status": "budget_exhausted",
+          "records": [
+            "https://docs.pi.dev/latest/extensions"
+          ]
+        },
+        "2": {
+          "status": "partial",
+          "records": [
+            "https://github.com/darkrei08/Wizard-AI"
+          ]
+        },
+        "3": {
+          "status": "partial",
+          "records": [
+            "https://nodejs.org/docs/v22.23.2/api/http.html"
+          ]
+        },
+        "4": {
+          "status": "partial",
+          "records": [
+            "https://github.com/sinclairzx81/typebox/"
+          ]
+        },
+        "5": {
+          "status": "partial",
+          "records": [
+            "https://github.com/nicobailon/pi-web-access"
+          ]
+        },
+        "6": {
+          "status": "complete",
+          "records": [
+            "https://nodejs.org/en/blog/release/v22.24.0"
+          ]
+        },
+        "7": {
+          "status": "partial",
+          "records": [
+            "https://github.com/heyhuynhgiabuu/pi-search"
+          ]
+        },
+        "8": {
+          "status": "budget_exhausted",
+          "records": [
+            "https://www.agenziaentrate.gov.it/portale/aree-tematiche/fatturazione-elettronica/guida-fatturazione-elettronica/come-predisporre-inviare-ricevere-fe/come-si-conservano-fe",
+            "https://www.agenziaentrate.gov.it/portale/aree-tematiche/fatturazione-elettronica/guida-fatturazione-elettronica/i-servizi-dell-agenzia-fe/servizio-conservazione-elettronica"
+          ]
+        }
+      }
+    }
+  },
+  "strictVerdicts": {
+    "1": "PASS all sets (docs.pi.dev)",
+    "2": "PASS A/B (darkrei08/pi-data-search), FAIL C (darkrei08/Wizard-AI wrong repo)",
+    "3": "PASS all sets (nodejs.org docs)",
+    "4": "FAIL strict all sets (github repo record, not TypeBox versioned docs; typebox.org retrieval PROVIDER_UNAVAILABLE in B)",
+    "5": "FAIL strict all sets (exactly 1 record each, expectation >=2 independent or one comparison)",
+    "6": "PASS all sets (nodejs.org dated release)",
+    "7": "FAIL strict all sets (exactly 1 record, no conflicting pair; A/C records are unrelated repos)",
+    "8": "PASS all sets (agenziaentrate.gov.it)"
+  },
+  "pattern": "Retrieval typically yields exactly 1 record per query: budget/attempts exhaust on failures before a second record lands. Sets A/B/C agree on 7/8 queries."
+}

@@ -52,6 +52,17 @@ docs record, and gated candidates failed closed as
 failed retrieval), query 9 `NO_SEARCH_PROVIDER`, query 10
 `BUDGET_EXHAUSTED` at 53 ms. Machine-readable results:
 `docs/benchmark-results.json`.
-Set A (engine) only: Pi Agent (B) and PiWorkflow researcher (C) sets are
-NOT RUN until the upstream capability propagation fix lands
-(pi-extensible-workflows#18).
+Sets A/B/C ran 2026-12-13 after the Wave 5 propagation fix (PR #35,
+upstream pi-extensible-workflows#19). Full per-set bundles and strict
+verdicts: `docs/benchmark-results-bc.json`; session evidence:
+`docs/wave5-sessions.md`.
+
+Strict verdicts against the table above: PASS on queries 1, 3, 6, 8 in
+all sets; query 2 PASS in A/B but FAIL in C (wrong repo record); queries
+4, 5, 7 FAIL strict in every set (4: repo record instead of TypeBox
+versioned docs; 5 and 7: exactly one record where the expectation needs
+a comparison or a conflicting pair). Retrieval typically yields one
+record per query: budget/attempts exhaust on failures before a second
+record lands. Set C first runs also showed intermittent
+`TOOL_NOT_REGISTERED` in children of a fresh parent without the shim
+selector; the warm-parent run completed all queries.
