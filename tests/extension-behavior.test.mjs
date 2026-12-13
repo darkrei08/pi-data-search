@@ -15,11 +15,16 @@ const cleanEnv = () => {
   }
 };
 
+let cachedTools;
 async function loadTools() {
+  // The extension guards against duplicate loads, so register exactly once
+  // per process and share the captured handlers across tests.
+  if (cachedTools) return cachedTools;
   cleanEnv();
   const mod = await import("../extensions/research.ts");
   const tools = new Map();
   mod.default({ registerTool: (tool) => tools.set(tool.name, tool) });
+  cachedTools = tools;
   return tools;
 }
 
@@ -63,6 +68,28 @@ test("agent arguments cannot enable hosted keyless (policy isolation)", async ()
   assert.notEqual(bundle.status, "ok");
 });
 
+test("operator settings file can enable hosted keyless (env-independent channel)", async () => {
+  const tools = await loadTools();
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "pds-agentdir-"));
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ extensionSettings: { "pi-data-search": { allowHostedKeyless: true } } }));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  delete process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+  try {
+    const result = await tools.get("research_status").execute("ts", {}, undefined);
+    const bundle = parse(result);
+    assert.equal(bundle.policy.allowHostedKeyless, true);
+    assert.equal(bundle.discovery[0].allowed, true);
+    assert.equal(bundle.status, "configured");
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+  }
+});
+
 test("oversized query and URL are rejected as BAD_INPUT before the engine", async () => {
   const tools = await loadTools();
   const search = await tools.get("research_search").execute("t3", { query: "x".repeat(1001) }, undefined);
@@ -70,6 +97,14 @@ test("oversized query and URL are rejected as BAD_INPUT before the engine", asyn
   assert.equal(search.details.status, "failed");
   const read = await tools.get("research_read").execute("t4", { url: "https://example.com/" + "x".repeat(4100) }, undefined);
   assert.equal(parse(read).code, "BAD_INPUT");
+});
+
+test("second load is a no-op (duplicate discovery guard)", async () => {
+  assert.equal((await loadTools()).size, 3);
+  const mod = await import("../extensions/research.ts");
+  const again = new Map();
+  mod.default({ registerTool: (tool) => again.set(tool.name, tool) });
+  assert.equal(again.size, 0);
 });
 
 test("caller bounds above operator ceilings are clamped, not honored", async () => {

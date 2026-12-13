@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 
 const extensionSource = readFileSync(new URL('../extensions/research.ts', import.meta.url), 'utf8');
-const projectLocalExists = existsSync(new URL('../.pi/extensions/research.ts', import.meta.url));
+const projectLocalSource = readFileSync(new URL('../.pi/extensions/research.ts', import.meta.url), 'utf8');
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 test('extension registers exactly the three research tools over the shared engine', () => {
@@ -35,8 +35,10 @@ test('package manifest publishes the extension with host-provided peers', () => 
   assert.equal(pkg.dependencies?.typebox, undefined);
 });
 
-test('exactly one registration path: no project-local shim duplicating package pi.extensions', () => {
-  // A .pi/extensions shim re-exporting the same module registers the same
-  // tools twice; Pi rejects the duplicate and the tools never load.
-  assert.equal(projectLocalExists, false);
+test('project-local shim re-exports the canonical module, guarded against double load', () => {
+  // Repo sessions discover .pi/extensions/*; installed packages use
+  // pi.extensions. Both can fire in this repo: the canonical module guards
+  // with a Symbol.for flag so the second load is a no-op, not a conflict.
+  assert.match(projectLocalSource, /from "\.\.\/\.\.\/extensions\/research\.ts"/);
+  assert.match(extensionSource, /Symbol\.for\("pi-data-search\.researchExtension"\)/);
 });
