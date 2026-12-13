@@ -954,6 +954,37 @@ test('collect parallel pool preserves input order and attempts accounting (#10)'
   }
 });
 
+test('boundContext preserves deep numbers when clipping (q7/PDS09-D)', () => {
+  const deep = `filler ${'word '.repeat(400)}stars 1,234 downloads 987654 rating 4.5`;
+  const records = [
+    { url: 'https://example.test/a', title: 'A', text: deep, citation: { url: 'https://example.test/a', title: 'A' } },
+    { url: 'https://example.test/b', title: 'B', text: 'second body', citation: { url: 'https://example.test/b', title: 'B' } },
+  ];
+  const bounded = boundContext(records, { maxResults: 5, maxChars: 900 });
+  assert.equal(bounded.records.length, 2);
+  assert.match(bounded.records[0].text, /\[numbers: [^\]]*1,234/);
+  assert.ok(JSON.stringify(bounded.records).length <= 900);
+});
+
+test('collect reports sufficiency verdicts (PDS09-D)', async () => {
+  const fixture = await listen((req, res) => {
+    if (req.url === '/ok') { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<html><title>ok</title><body>fine</body></html>'); }
+    else { res.writeHead(503); res.end('no'); }
+  });
+  try {
+    const good = await collect([`${fixture.url}/ok`], { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(good.status, 'complete');
+    assert.equal(good.sufficiency.verdict, 'sufficient');
+    const mixed = await collect([`${fixture.url}/ok`, `${fixture.url}/bad`], { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(mixed.sufficiency.verdict, 'partial');
+    assert.ok(mixed.sufficiency.reasons.includes('failures'));
+    const none = await collect([`${fixture.url}/bad`], { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(none.sufficiency.verdict, 'insufficient');
+  } finally {
+    await close(fixture.server);
+  }
+});
+
 test('source freshness uses provider dates and retrieval stays separate', async () => {
   const fixture = await listen((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html', 'last-modified': 'Wed, 01 Jan 2025 00:00:00 GMT' });
