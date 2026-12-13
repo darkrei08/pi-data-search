@@ -2,9 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { resolveAllowHostedKeyless } from '../skills/pi-data-search/bin/budget.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   canonicalizeUrl,
@@ -12,10 +15,18 @@ import {
   freshness,
   deduplicate,
   boundContext,
+  rankRecords,
   assertPublicDestination,
   collect,
   fetchResearch,
 } from '../skills/pi-data-search/bin/search.mjs';
+
+// Isolate operator policy: point the agent dir at an empty temp dir so the
+// developer's real settings.json (which may opt in to hosted keyless) never
+// leaks into policy assertions. Tests that exercise the settings channel
+// override PI_CODING_AGENT_DIR themselves.
+process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'pds-test-agentdir-'));
+delete process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('../skills/pi-data-search/bin/search.mjs', import.meta.url));
@@ -53,7 +64,8 @@ test('provider matrix is complete and has no duplicate automatic attempts', () =
     [['HTTP', 'automatic: first'], ['Crawl4AI', 'automatic: second'], ['Playwright', 'automatic: final (opt-in)']],
   );
   assert.equal(new Set(rows.filter((row) => row[5].startsWith('automatic:')).map((row) => row[0])).size, 3);
-  assert.deepEqual(rows.filter((row) => row[5] === 'explicit only').map((row) => row[0]), ['Firecrawl', 'Lightpanda', 'BrowserOS', 'Scrapling', 'Scrape_01']);
+  assert.deepEqual(rows.filter((row) => row[5] === 'explicit only').map((row) => row[0]), ['Firecrawl', 'BrowserOS', 'Scrapling', 'Scrape_01']);
+  assert.equal(rows.find((row) => row[0] === 'Lightpanda')[5], 'reference only — never select');
   assert.match(skillText, /The helper's only automatic fallback is `HTTP -> configured Crawl4AI -> opt-in Playwright`, once per provider and in that order\./);
   assert.match(providerReferenceText, /Route selection is need-based, not a provider fan-out\./);
 });
@@ -68,6 +80,45 @@ test('canonicalizes sources and reports freshness without guessing publication d
   assert.deepEqual(freshness({ retrievedAt: null, now: '2026-10-27T01:00:00Z', maxAgeDays: 1 }), { status: 'unknown', ageDays: null });
 });
 
+test('operator policy resolver is deny-wins across env and settings file', () => {
+  const previousEnv = process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  const dir = mkdtempSync(join(tmpdir(), 'pds-policy-'));
+  const setSettings = (value) => writeFileSync(join(dir, 'settings.json'), JSON.stringify({ extensionSettings: { 'pi-data-search': { allowHostedKeyless: value } } }));
+  try {
+    process.env.PI_CODING_AGENT_DIR = dir;
+    const cases = [
+      // [env, settings, expected]
+      [undefined, undefined, false],
+      ['1', undefined, true],
+      [undefined, true, true],
+      ['1', true, true],
+      ['1', false, false],
+      ['0', true, false],
+      ['false', true, false],
+      [undefined, false, false],
+      ['yes', undefined, false],
+      [undefined, 'true', false],
+    ];
+    for (const [env, settings, expected] of cases) {
+      if (env === undefined) delete process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+      else process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = env;
+      if (settings === undefined) writeFileSync(join(dir, 'settings.json'), '{}');
+      else setSettings(settings);
+      assert.equal(resolveAllowHostedKeyless(), expected, `env=${env} settings=${settings}`);
+    }
+    // Explicit CLI enable cannot override an explicit denial either.
+    process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = '0';
+    setSettings(true);
+    assert.equal(resolveAllowHostedKeyless(true), false);
+  } finally {
+    if (previousEnv === undefined) delete process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+    else process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = previousEnv;
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+  }
+});
+
 test('deduplicates canonical URLs and repeated content, then bounds context', () => {
   const records = [
     { url: 'https://example.test/a?utm_campaign=x', title: 'A', text: 'same text', provider: 'http' },
@@ -77,7 +128,7 @@ test('deduplicates canonical URLs and repeated content, then bounds context', ()
   const unique = deduplicate(records);
   assert.equal(unique.length, 2);
   assert.deepEqual(unique[0].providers, ['http', 'crawl4ai']);
-  const bounded = boundContext(unique, { maxResults: 1, maxChars: 30 });
+  const bounded = boundContext(unique, { maxResults: 1, maxChars: 111 });
   assert.equal(bounded.records.length, 1);
   assert.equal(bounded.records[0].text, 'same t…');
   assert.equal(bounded.truncated, true);
@@ -86,6 +137,16 @@ test('deduplicates canonical URLs and repeated content, then bounds context', ()
     { url: 'https://example.test/p?token=redacted', title: 'P', text: 'second', provider: 'crawl4ai' },
   ]);
   assert.deepEqual(colliding.map((record) => record.text).sort(), ['first', 'second']);
+});
+
+test('boundContext shares budget fairly instead of starving later records', () => {
+  const records = [0, 1, 2].map((i) => ({
+    url: `https://example.test/r${i}`, title: `R${i}`, text: 'x'.repeat(5000), provider: 'http',
+    citation: { url: `https://example.test/r${i}`, title: `R${i}`, retrievedAt: '2026-12-13T00:00:00Z' },
+  }));
+  const bounded = boundContext(records, { maxResults: 3, maxChars: 3000 });
+  assert.equal(bounded.records.length, 3);
+  for (const record of bounded.records) assert.equal(record.text.length < 5000, true);
 });
 
 test('collect returns citations and freshness for a successful HTTP fetch', async () => {
@@ -271,7 +332,10 @@ test('connects only to the address the DNS validation approved', async () => {
       fetchResearch(`http://pinned.invalid:${port}/page`, { allowPrivateNetwork: true, crawl4aiUrl: '', lookupImpl: lookupReturning([{ address: '127.0.0.2', family: 4 }]) }),
       (error) => {
         assert.equal(error.code, 'PROVIDER_UNAVAILABLE');
-        assert.equal(error.attempts[0].code, 'ECONNREFUSED');
+        // Linux loopback refuses 127.0.0.2 fast; macOS runners filter/drop the
+        // SYN so the pinned attempt times out. Either proves the client tried
+        // only the validated address; requests===0 below is the security assert.
+        assert.ok(['ECONNREFUSED', 'TIMEOUT'].includes(error.attempts[0].code), `unexpected attempt code ${error.attempts[0].code}`);
         return true;
       },
     );
@@ -842,15 +906,86 @@ test('bounding reports clipping and omission consistently', () => {
   assert.equal(overUrl.records.length, 0);
   assert.equal(overUrl.truncated, false);
   assert.equal(overUrl.omitted, 2);
-  const clipped = boundContext(two, { maxResults: 5, maxChars: 26 });
+  const clipped = boundContext(two, { maxResults: 5, maxChars: 46 });
   assert.equal(clipped.truncated, true);
-  assert.equal(clipped.records[0].text, 'abc…');
+  // Fair share: first record gets half the remaining text budget so the
+  // second record is not starved (was greedy 'abc…' before PDS09-B).
+  assert.equal(clipped.records[0].text, 'a…');
   const titled = [{ url: 'https://example.test/1', text: 'abcde', title: 'a very long title here', citation: { url: 'https://example.test/1', title: 'a very long title here' } }];
   const titleBounded = boundContext(titled, { maxResults: 5, maxChars: 10 });
   assert.equal(titleBounded.records.length, 0);
   assert.equal(titleBounded.omitted, 1);
-  const titleFit = boundContext(titled, { maxResults: 5, maxChars: 52 });
-  assert.equal(titleFit.records[0].title.length * 2 + titleFit.records[0].text.length + 44 <= 52, true);
+  const titleFit = boundContext(titled, { maxResults: 5, maxChars: 140 });
+  assert.equal(JSON.stringify(titleFit.records[0]).length <= 140, true);
+});
+
+test('rankRecords promotes exact repo and versioned docs, keeps order otherwise', () => {
+  const rec = (url, title = '', text = 'body') => ({ url, title, text, citation: { url, title } });
+  const landing = rec('https://github.com/sinclair/typebox', 'GitHub repo');
+  const pinned = rec('https://unpkg.com/@sinclair/typebox@0.28.15/build/cjs/typebox.d.ts', 'typebox.d.ts', 'exports for 0.28.15');
+  const other = rec('https://example.test/other', 'Other');
+  // Versioned-docs intent: pinned artifact (version in URL/text) beats landing page.
+  assert.deepEqual(rankRecords([landing, pinned, other], 'TypeBox 0.28.15 Value API').map((r) => r.url), [pinned.url, landing.url, other.url]);
+  // Exact-repo intent: owner/repo slug first.
+  const exact = rec('https://github.com/darkrei08/pi-data-search', 'pi-data-search');
+  const wrong = rec('https://github.com/someone-else/wizard-ai', 'Wizard AI');
+  assert.deepEqual(rankRecords([wrong, exact], 'darkrei08/pi-data-search extension').map((r) => r.url), [exact.url, wrong.url]);
+  // No intent signals: discovery order preserved verbatim.
+  assert.deepEqual(rankRecords([landing, other], 'some general question').map((r) => r.url), [landing.url, other.url]);
+  assert.deepEqual(rankRecords([other], '').map((r) => r.url), [other.url]);
+});
+
+test('collect parallel pool preserves input order and attempts accounting (#10)', async () => {
+  let hits = 0;
+  const fixture = await listen((req, res) => {
+    hits += 1;
+    const n = new URL(req.url, 'http://x').pathname.slice(1);
+    setTimeout(() => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(`<html><title>page ${n}</title><body>body ${n}</body></html>`); }, 120);
+  });
+  try {
+    const urls = [0, 1, 2, 3, 4].map((n) => `${fixture.url}/${n}`);
+    const started = performance.now();
+    const parallel = await collect(urls, { allowPrivateNetwork: true, crawl4aiUrl: '', concurrency: 5 });
+    const elapsed = performance.now() - started;
+    assert.equal(hits, 5);
+    assert.equal(parallel.status, 'complete');
+    assert.deepEqual(parallel.records.map((r) => r.title), ['page 0', 'page 1', 'page 2', 'page 3', 'page 4']);
+    assert.ok(elapsed < 400, `parallel wall ${elapsed}ms must beat sequential ~600ms`);
+    assert.equal(parallel.records.reduce((sum, r) => sum + r.attempts.length + 1, 0), 5);
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('boundContext preserves deep numbers when clipping (q7/PDS09-D)', () => {
+  const deep = `filler ${'word '.repeat(400)}stars 1,234 downloads 987654 rating 4.5`;
+  const records = [
+    { url: 'https://example.test/a', title: 'A', text: deep, citation: { url: 'https://example.test/a', title: 'A' } },
+    { url: 'https://example.test/b', title: 'B', text: 'second body', citation: { url: 'https://example.test/b', title: 'B' } },
+  ];
+  const bounded = boundContext(records, { maxResults: 5, maxChars: 900 });
+  assert.equal(bounded.records.length, 2);
+  assert.match(bounded.records[0].text, /\[numbers: [^\]]*1,234/);
+  assert.ok(JSON.stringify(bounded.records).length <= 900);
+});
+
+test('collect reports sufficiency verdicts (PDS09-D)', async () => {
+  const fixture = await listen((req, res) => {
+    if (req.url === '/ok') { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<html><title>ok</title><body>fine</body></html>'); }
+    else { res.writeHead(503); res.end('no'); }
+  });
+  try {
+    const good = await collect([`${fixture.url}/ok`], { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(good.status, 'complete');
+    assert.equal(good.sufficiency.verdict, 'sufficient');
+    const mixed = await collect([`${fixture.url}/ok`, `${fixture.url}/bad`], { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(mixed.sufficiency.verdict, 'partial');
+    assert.ok(mixed.sufficiency.reasons.includes('failures'));
+    const none = await collect([`${fixture.url}/bad`], { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.equal(none.sufficiency.verdict, 'insufficient');
+  } finally {
+    await close(fixture.server);
+  }
 });
 
 test('source freshness uses provider dates and retrieval stays separate', async () => {
@@ -896,4 +1031,655 @@ test('Playwright payloads are validated like any other provider', async () => {
   } finally {
     await close(target.server);
   }
+});
+
+test('evidence text is redacted like titles and URLs', async () => {
+  const fixture = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<html><head><title>Doc</title></head><body><p>See https://x.test/docs?api_key=secretvalue and ?token=abc123 for details</p></body></html>');
+  });
+  try {
+    const { record } = await fetchResearch(`${fixture.url}/docs`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.doesNotMatch(record.text, /secretvalue|abc123/);
+    assert.match(record.text, /<redacted>/);
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('Playwright results without a matching source URL are rejected', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  try {
+    for (const payload of [{ text: '# Hi' }, { url: 'not a url', text: '# Hi' }]) {
+      const browser = await listen((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)); });
+      try {
+        await assert.rejects(fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: '', playwrightUrl: `${browser.url}/scrape`, enablePlaywright: true }), (error) => {
+          assert.equal(error.attempts.find((attempt) => attempt.provider === 'playwright').code, 'URL_MISMATCH');
+          return true;
+        });
+      } finally {
+        await close(browser.server);
+      }
+    }
+  } finally {
+    await close(target.server);
+  }
+});
+
+test('Crawl4AI single result without a source URL is rejected, not guessed', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  const crawl = await listen((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ results: [{ markdown: '# Hi' }] })); });
+  try {
+    await assert.rejects(fetchResearch(`${target.url}/page`, { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token' }), (error) => {
+      assert.equal(error.attempts.find((attempt) => attempt.provider === 'crawl4ai').code, 'URL_MISMATCH');
+      return true;
+    });
+  } finally {
+    await close(target.server);
+    await close(crawl.server);
+  }
+});
+
+test('collect bounds serialized failures inside the output budget', async () => {
+  const target = await listen((req, res) => { res.writeHead(503); res.end('unavailable'); });
+  try {
+    const urls = Array.from({ length: 40 }, (_, index) => `${target.url}/missing-${index}`);
+    const result = await collect(urls, { allowPrivateNetwork: true, timeoutMs: 200, crawl4aiUrl: '', maxChars: 600 });
+    assert.equal(result.records.length, 0);
+    assert.ok(result.failures.length < 40, 'failures must be bounded');
+    assert.ok(JSON.stringify(result).length <= 600, `serialized ${JSON.stringify(result).length} exceeds budget`);
+    assert.ok(result.omitted > 0);
+  } finally {
+    await close(target.server);
+  }
+});
+
+test('boundContext reports truncation when only the title is clipped', () => {
+  const longTitle = 'x'.repeat(100);
+  const bounded = boundContext([{ url: 'https://example.test/a', title: longTitle, text: 'hi', citation: { url: 'https://example.test/a', title: longTitle } }], { maxChars: 160 });
+  assert.equal(bounded.truncated, true);
+  assert.ok(bounded.records[0].title.length < longTitle.length);
+});
+
+test('HTTP redirect keeps requested URL provenance beside the final citation', async () => {
+  const fixture = await listen((req, res) => {
+    if (req.url === '/old') { res.writeHead(302, { location: '/page' }); res.end(); return; }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end('<html><head><title>Page</title></head><body><p>Redirected content</p></body></html>');
+  });
+  try {
+    const { record } = await fetchResearch(`${fixture.url}/old`, { allowPrivateNetwork: true, crawl4aiUrl: '' });
+    assert.match(record.citation.url, /\/page$/);
+    assert.equal(record.requestedUrl, `${fixture.url}/old`);
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('collect keeps a clipped record and a failure together inside the budget', async () => {
+  const fixture = await listen((req, res) => {
+    if (req.url === '/missing') { res.writeHead(503); res.end('unavailable'); return; }
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    res.end(`<html><head><title>Doc</title></head><body><p>${'word '.repeat(120)}</p></body></html>`);
+  });
+  try {
+    const result = await collect([`${fixture.url}/doc`, `${fixture.url}/missing`], { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', maxChars: 2000 });
+    assert.equal(result.records.length, 1);
+    assert.equal(result.failures.length, 1);
+    assert.ok(Buffer.byteLength(JSON.stringify(result, null, 2), 'utf8') <= 2000, 'emitted indented JSON exceeds byte budget');
+  } finally {
+    await close(fixture.server);
+  }
+});
+
+test('boundContext charges JSON escaping against the budget', () => {
+  const bounded = boundContext([{ url: 'https://example.test/1', text: '"'.repeat(200) }], { maxChars: 120 });
+  assert.equal(bounded.truncated, true);
+  assert.equal(bounded.records.length, 1);
+  assert.ok(JSON.stringify(bounded.records[0]).length <= 120, `record serialized ${JSON.stringify(bounded.records[0]).length} exceeds budget`);
+});
+
+// --- Wave 3 / PDS-04 budget module ---
+
+async function budgetFixture() {
+  const state = { hits: 0 };
+  const fixture = await listen((req, res) => {
+    state.hits += 1;
+    if (req.url === '/slow') {
+      setTimeout(() => { res.writeHead(200, { 'content-type': 'text/html' }); res.end('<html><head><title>Slow</title></head><body><p>Slow but real article body text with enough prose to pass extraction gates for testing purposes here.</p></body></html>'); }, 400);
+      return;
+    }
+    if (req.url === '/missing' || req.url === '/missing2') { res.writeHead(404, { 'content-type': 'text/html' }); res.end('<html><head><title>Not found</title></head><body><p>missing</p></body></html>'); return; }
+    if (req.url === '/unicode') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end(`<html><head><title>Caf\u00e9 \u2603</title></head><body><p>${'Caf\u00e9 \u2603 d\u00e9j\u00e0 vu na\u00efve fa\u00e7ade r\u00e9sum\u00e9. '.repeat(12)}</p></body></html>`);
+      return;
+    }
+    if (req.url === '/secrets') {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<html><head><title>Doc</title></head><body><p>Header Authorization: Bearer synthetic-token-123 and api_key=syntheticsecret99 plus https://x.test/a%3Ftoken%3Dsyntheticenc99 and password rotation policy prose for practitioners. Payload {"token":"syntheticjson99","message":"hello"} and https://x.test/blob?X-Amz-Signature=syntheticsig99&X-Amz-Credential=AKIASYNTHETIC end.</p></body></html>');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Doc</title></head><body><p>Documentation prose that is long enough to be extracted as article text for this test fixture purpose.</p></body></html>');
+  });
+  return { ...fixture, state, close: () => close(fixture.server) };
+}
+
+test('budget module measures emitted indented JSON in UTF-8 bytes', async () => {
+  const { serializedBytes, createBudget } = await import('../skills/pi-data-search/bin/budget.mjs');
+  const value = { records: [], note: 'caf\u00e9 \u2603' };
+  assert.equal(serializedBytes(value), Buffer.byteLength(JSON.stringify(value, null, 2), 'utf8'));
+  const budget = createBudget({ deadlineMs: 25 });
+  assert.ok(budget.remainingMs() > 0 && budget.remainingMs() <= 25);
+  await new Promise((resolve) => setTimeout(resolve, 35));
+  assert.ok(budget.remainingMs() <= 0);
+  assert.equal(budget.exhausted(), true);
+  assert.equal(createBudget({ deadlineMs: 0 }).exhausted(), true);
+});
+
+test('BUD-01 failed research keeps status failed when every failure is omitted', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const result = await collect([`${fixture.url}/missing`, `${fixture.url}/missing2`], { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', maxChars: 10 });
+    assert.equal(result.status, 'failed');
+    assert.ok(result.code);
+    assert.equal(result.records.length, 0);
+    assert.ok(result.omittedFailures >= 2, `omittedFailures=${result.omittedFailures}`);
+    assert.equal(result.omitted, result.omittedRecords + result.omittedFailures);
+    assert.equal(result.truncated, true);
+  } finally { await fixture.close(); }
+});
+
+test('BUD-01 CLI exits 1 on fully failed research even with tiny budget', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const run = spawnSync(process.execPath, [cli, '--url', `${fixture.url}/missing`, '--json', '--max-chars', '10'], { encoding: 'utf8', env: { ...process.env, RESEARCH_ALLOW_PRIVATE_NETWORK: '1' } });
+    assert.notEqual(run.status, 0, `stdout=${run.stdout} stderr=${run.stderr}`);
+    assert.equal(JSON.parse(run.stdout).status, 'failed');
+    const plain = spawnSync(process.execPath, [cli, '--url', `${fixture.url}/missing`, '--max-chars', '10'], { encoding: 'utf8', env: { ...process.env, RESEARCH_ALLOW_PRIVATE_NETWORK: '1' } });
+    assert.notEqual(plain.status, 0);
+    assert.match(plain.stdout, /\[status\] failed /);
+  } finally { await fixture.close(); }
+});
+
+test('BUD-02 emitted indented JSON fits byte budget with unicode content', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const result = await collect([`${fixture.url}/unicode`], { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', maxChars: 350 });
+    const bytes = Buffer.byteLength(JSON.stringify(result, null, 2), 'utf8');
+    assert.ok(bytes <= 350, `emitted ${bytes} bytes > 350`);
+    assert.equal(result.status, 'complete');
+  } finally { await fixture.close(); }
+});
+
+test('BUD-04 global deadline aborts slow provider and reports budget_exhausted', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const started = Date.now();
+    const result = await collect([`${fixture.url}/slow`], { allowPrivateNetwork: true, timeoutMs: 5000, crawl4aiUrl: '', deadlineMs: 90, maxChars: 4000 });
+    assert.ok(Date.now() - started < 1500, `elapsed ${Date.now() - started}ms`);
+    assert.equal(result.status, 'budget_exhausted');
+    assert.equal(result.records.length, 0);
+  } finally { await fixture.close(); }
+});
+
+test('BUD-04 maxAttempts stops new attempts with accurate skipped count', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const urls = [`${fixture.url}/missing`, `${fixture.url}/missing2`, `${fixture.url}/doc`];
+    const result = await collect(urls, { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', maxAttempts: 1, maxChars: 8000 });
+    assert.ok(result.skipped >= 1, `skipped=${result.skipped}`);
+    assert.equal(result.status, 'budget_exhausted');
+    const zero = await collect(urls, { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', maxAttempts: 0, maxChars: 8000 });
+    assert.equal(zero.status, 'budget_exhausted');
+    assert.equal(zero.skipped, urls.length);
+  } finally { await fixture.close(); }
+});
+
+test('BUD-04 pre-aborted signal reports cancelled without fetching', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const controller = new AbortController();
+    controller.abort();
+    const before = fixture.state.hits;
+    const result = await collect([`${fixture.url}/doc`], { allowPrivateNetwork: true, timeoutMs: 300, crawl4aiUrl: '', signal: controller.signal, maxChars: 4000 });
+    assert.equal(result.status, 'cancelled');
+    assert.equal(result.code, 'CANCELLED');
+    assert.equal(fixture.state.hits, before);
+  } finally { await fixture.close(); }
+});
+
+test('BUD-05 redaction covers bearer text, key assignments and encoded params', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const result = await collect([`${fixture.url}/secrets`], { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', maxChars: 8000 });
+    assert.equal(result.records.length, 1);
+    const joined = `${result.records[0].title} ${result.records[0].text}`;
+    for (const secret of ['synthetic-token-123', 'syntheticsecret99', 'syntheticenc99', 'syntheticjson99', 'syntheticsig99', 'AKIASYNTHETIC']) {
+      assert.ok(!joined.includes(secret), `leaked ${secret}`);
+    }
+    assert.ok(joined.includes('<redacted>'));
+    assert.ok(joined.includes('password rotation'));
+  } finally { await fixture.close(); }
+});
+
+test('long access-denied page is a terminal gate, not evidence', async () => {
+  const fixture = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<html><head><title>Access Denied</title></head><body><p>${'You do not have permission to access this resource on this server. Reference edge errors and request identifiers follow in boilerplate text. '.repeat(6)}</p></body></html>`);
+  });
+  try {
+    await assert.rejects(fetchResearch(`${fixture.url}/denied`, { allowPrivateNetwork: true, crawl4aiUrl: '' }), (error) => {
+      assert.equal(error.code, 'GATED_DESTINATION');
+      assert.equal(error.attempts[0].code, 'GATED_DESTINATION');
+      return true;
+    });
+  } finally { await close(fixture.server); }
+});
+
+test('known binary document URL is not escalated to browser providers after HTTP failure', async () => {
+  let crawlHits = 0;
+  const crawl = await listen((req, res) => { crawlHits += 1; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ results: [{ url: 'x', markdown: '# Rendered' }] })); });
+  try {
+    await assert.rejects(fetchResearch('http://127.0.0.1:1/report.pdf', { allowPrivateNetwork: true, crawl4aiUrl: `${crawl.url}/crawl`, crawl4aiToken: 'test-token', timeoutMs: 300 }), (error) => {
+      assert.equal(error.code, 'UNSUPPORTED_FORMAT');
+      assert.deepEqual(error.attempts.map((attempt) => attempt.provider), ['http']);
+      return true;
+    });
+    assert.equal(crawlHits, 0);
+  } finally { await close(crawl.server); }
+});
+
+test('empty collect with zero budget reports no truncation', async () => {
+  const result = await collect([], { maxChars: 0 });
+  assert.equal(result.truncated, false);
+  assert.equal(result.omitted, 0);
+  assert.equal(result.status, 'complete');
+});
+
+test('assertPublicDestination rejects credential-bearing URLs', async () => {
+  const { assertPublicDestination } = await import('../skills/pi-data-search/bin/search.mjs');
+  await assert.rejects(assertPublicDestination(new URL('http://alice:synthetic@127.0.0.1:1/x'), { allowPrivateNetwork: true }), (error) => {
+    assert.equal(error.code, 'UNSAFE_DESTINATION');
+    return true;
+  });
+});
+
+// --- Wave 3 / PDS-05 discovery adapter + PDS-06 query path ---
+
+async function discoveryFixture(results) {
+  const state = { hits: 0 };
+  const fixture = await listen((req, res) => {
+    state.hits += 1;
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', () => {
+      const meta = { ok: true, results, sources: [{ id: 'github', status: 'ok', items: results.length }] };
+      const text = `[meta] ${JSON.stringify(meta)}\n1. HANDLE · Some Title : github · 1 indexes`;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text }] } }));
+    });
+  });
+  return { ...fixture, state, close: () => close(fixture.server) };
+}
+
+test('discover returns validated candidates and backend provenance', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const fixture = await discoveryFixture([
+    { rank: 1, url: 'https://example.test/a', source_type: 'community', handle: 'H1' },
+    { rank: 2, url: 'ftp://example.test/b', source_type: 'community', handle: 'H2' },
+    { rank: 3, url: 'https://user:synthetic@example.test/c', source_type: 'community', handle: 'H3' },
+  ]);
+  try {
+    const result = await discover('some query', { endpoint: `${fixture.url}/mcp`, policy: { allowHostedKeyless: true } });
+    assert.equal(result.status, 'complete');
+    assert.deepEqual(result.candidates.map((c) => c.url), ['https://example.test/a']);
+    assert.equal(result.dropped, 2);
+    assert.deepEqual(result.backends, [{ id: 'github', status: 'ok' }]);
+    assert.equal(result.provider, 'donsetch');
+  } finally { await fixture.close(); }
+});
+
+test('discover rejects empty query and exhausted deadline without fetching', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const fixture = await discoveryFixture([]);
+  try {
+    const bad = await discover('  ', { endpoint: `${fixture.url}/mcp`, policy: { allowHostedKeyless: true } });
+    assert.equal(bad.status, 'failed');
+    assert.equal(bad.code, 'BAD_INPUT');
+    const exhausted = await discover('query', { endpoint: `${fixture.url}/mcp`, deadlineMs: 0, policy: { allowHostedKeyless: true } });
+    assert.equal(exhausted.status, 'budget_exhausted');
+    assert.equal(fixture.state.hits, 0);
+  } finally { await fixture.close(); }
+});
+
+test('provider policy blocks local providers and strict local-only mode', async () => {
+  const { discover, providerStatus } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  assert.equal(providerStatus({}, {}).available, false);
+  assert.equal(providerStatus({ allowHostedKeyless: true }, {}).available, true);
+  assert.equal(providerStatus({ allowHostedKeyless: true, allowLocalProviders: false }, {}).available, false);
+  assert.equal(providerStatus({ allowHostedKeyless: true, strictLocalOnly: true }, {}).available, false);
+  const blocked = await discover('query', { policy: { allowLocalProviders: false } });
+  assert.equal(blocked.code, 'NO_SEARCH_PROVIDER');
+  assert.equal(blocked.status, 'failed');
+});
+
+test('discover normalizes upstream HTTP failures', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const fixture = await listen((req, res) => { res.writeHead(500); res.end('boom'); });
+  try {
+    const result = await discover('query', { endpoint: `${fixture.url}/mcp`, policy: { allowHostedKeyless: true } });
+    assert.equal(result.status, 'failed');
+    assert.equal(result.code, 'PROVIDER_UNAVAILABLE');
+    assert.equal(result.attempts[0].provider, 'donsetch');
+  } finally { await close(fixture.server); }
+});
+
+test('searchQuery goes from query to evidence through one shared budget', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const articles = await listen((req, res) => {
+    if (req.url === '/missing') { res.writeHead(404); res.end('nope'); return; }
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Found</title></head><body><p>Documentation prose long enough to be extracted as article evidence for the query pipeline test fixture purpose.</p></body></html>');
+  });
+  const discovery = await discoveryFixture([
+    { rank: 1, url: `${articles.url}/doc`, source_type: 'community', handle: 'H1' },
+    { rank: 2, url: `${articles.url}/missing`, source_type: 'community', handle: 'H2' },
+  ]);
+  try {
+    const result = await searchQuery('some query', { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', allowHostedKeyless: true, endpoint: `${discovery.url}/mcp`, maxChars: 12000 });
+    assert.equal(result.records.length, 1);
+    assert.equal(result.status, 'partial');
+    assert.equal(result.discovery.provider, 'donsetch');
+    assert.equal(result.discovery.candidates.length, 2);
+  } finally { await discovery.close(); await close(articles.server); }
+});
+
+test('searchQuery without discovery candidates reports NO_SEARCH_PROVIDER status', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const result = await searchQuery('some query', { endpoint: 'http://127.0.0.1:1/mcp', timeoutMs: 300, maxChars: 4000 });
+  assert.equal(result.status, 'failed');
+  assert.equal(result.records.length, 0);
+  assert.equal(result.discovery.status, 'failed');
+});
+
+test('searchQuery redacts candidate URLs and fits discovery inside the byte budget', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const articles = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Found</title></head><body><p>Documentation prose long enough to be extracted as article evidence for the query pipeline test fixture purpose.</p></body></html>');
+  });
+  const discovery = await discoveryFixture([
+    { rank: 1, url: `${articles.url}/doc?token=synthetictok99`, source_type: 'community', handle: 'H1' },
+  ]);
+  try {
+    const result = await searchQuery('some query', { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', allowHostedKeyless: true, endpoint: `${discovery.url}/mcp`, maxChars: 600 });
+    const joined = JSON.stringify(result.discovery.candidates);
+    assert.ok(!joined.includes('synthetictok99'), `candidate URL leaked token: ${joined}`);
+    assert.ok(Buffer.byteLength(JSON.stringify(result, null, 2), 'utf8') <= 600, 'emitted JSON exceeds byte budget');
+  } finally { await discovery.close(); await close(articles.server); }
+});
+
+test('searchQuery enforces --max-results on retrieved records', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const articles = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end(`<html><head><title>Doc ${req.url}</title></head><body><p>Documentation prose long enough to be extracted as article evidence for the query pipeline test fixture purpose.</p></body></html>`);
+  });
+  const discovery = await discoveryFixture([
+    { rank: 1, url: `${articles.url}/one`, source_type: 'community', handle: 'H1' },
+    { rank: 2, url: `${articles.url}/two`, source_type: 'community', handle: 'H2' },
+  ]);
+  try {
+    const result = await searchQuery('some query', { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', allowHostedKeyless: true, endpoint: `${discovery.url}/mcp`, maxChars: 12000, maxResults: 1 });
+    assert.equal(result.records.length, 1);
+  } finally { await discovery.close(); await close(articles.server); }
+});
+
+test('discover accepts SSE responses, rejects malformed content, strips fragments', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const policy = { allowHostedKeyless: true };
+  const metaText = (results) => `[meta] ${JSON.stringify({ ok: true, results, sources: [] })}\n1. H1 · Frag Doc : example · 1 indexes`;
+  const sse = await listen((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const payload = { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: metaText([{ rank: 1, url: 'https://example.test/a#access_token=syntheticfrag', source_type: 'x', handle: 'H1' }]) }] } };
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(`event: message\ndata: ${JSON.stringify(payload)}\n\n`);
+    });
+  });
+  try {
+    const viaSse = await discover('q', { endpoint: `${sse.url}/mcp`, policy });
+    assert.equal(viaSse.status, 'complete');
+    assert.equal(viaSse.candidates[0].url, 'https://example.test/a');
+    assert.equal(viaSse.candidates[0].title, 'Frag Doc');
+  } finally { await close(sse.server); }
+  const malformed = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [null, { type: 'text', text: 'plain text without meta' }] } }));
+  });
+  try {
+    const bad = await discover('q', { endpoint: `${malformed.url}/mcp`, policy });
+    assert.equal(bad.status, 'failed');
+    assert.equal(bad.code, 'BAD_RESPONSE');
+  } finally { await close(malformed.server); }
+});
+
+test('discover honors caller timeoutMs, caps response size, redacts candidate titles', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const policy = { allowHostedKeyless: true };
+  const slow = await listen((req, res) => {
+    setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{}'); }, 400);
+  });
+  try {
+    const started = Date.now();
+    const timedOut = await discover('q', { endpoint: `${slow.url}/mcp`, policy, timeoutMs: 60 });
+    assert.equal(timedOut.status, 'failed');
+    assert.equal(timedOut.code, 'TIMEOUT');
+    assert.ok(Date.now() - started < 300, `elapsed ${Date.now() - started}ms`);
+  } finally { await close(slow.server); }
+  const big = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: 'x'.repeat(2_100_000) }] } }));
+  });
+  try {
+    const oversized = await discover('q', { endpoint: `${big.url}/mcp`, policy });
+    assert.equal(oversized.status, 'failed');
+    assert.equal(oversized.code, 'BAD_RESPONSE');
+  } finally { await close(big.server); }
+  const titled = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    const meta = { ok: true, results: [{ rank: 1, url: 'https://example.test/a', source_type: 'x', handle: 'H1' }], sources: [] };
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: `[meta] ${JSON.stringify(meta)}\n1. H1 · leaked token=synthetictok99 here : example · 1 indexes` }] } }));
+  });
+  try {
+    const found = await discover('q', { endpoint: `${titled.url}/mcp`, policy });
+    assert.equal(found.status, 'complete');
+    assert.ok(!found.candidates[0].title.includes('synthetictok99'), `title leaked: ${found.candidates[0].title}`);
+  } finally { await close(titled.server); }
+});
+
+test('searchQuery accounts candidates omitted by maxCandidates', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const articles = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Found</title></head><body><p>Documentation prose long enough to be extracted as article evidence for the query pipeline test fixture purpose.</p></body></html>');
+  });
+  const discovery = await discoveryFixture([
+    { rank: 1, url: `${articles.url}/one`, source_type: 'community', handle: 'H1' },
+    { rank: 2, url: `${articles.url}/two`, source_type: 'community', handle: 'H2' },
+  ]);
+  try {
+    const result = await searchQuery('some query', { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', allowHostedKeyless: true, endpoint: `${discovery.url}/mcp`, maxChars: 12000, maxCandidates: 1 });
+    assert.equal(result.discovery.candidates.length, 1);
+    assert.equal(result.discovery.omittedCandidates, 1);
+  } finally { await discovery.close(); await close(articles.server); }
+});
+
+// --- Wave 4 / R07 runtime hardening ---
+
+test('R07-01 createBudget has a bounded default deadline', async () => {
+  const { createBudget, DEFAULT_DEADLINE_MS } = await import('../skills/pi-data-search/bin/budget.mjs');
+  const budget = createBudget({});
+  assert.ok(Number.isFinite(budget.remainingMs()));
+  assert.ok(budget.remainingMs() > 0 && budget.remainingMs() <= DEFAULT_DEADLINE_MS);
+  assert.ok(DEFAULT_DEADLINE_MS > 0 && DEFAULT_DEADLINE_MS <= 300_000);
+});
+
+test('R07-02 maxAttempts=0 prevents discovery network calls; attempts are shared', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const discovery = await discoveryFixture([{ rank: 1, url: 'https://example.test/a', source_type: 'x', handle: 'H1' }]);
+  try {
+    const zero = await searchQuery('q', { endpoint: `${discovery.url}/mcp`, allowHostedKeyless: true, maxAttempts: 0, maxChars: 4000 });
+    assert.equal(zero.status, 'budget_exhausted');
+    assert.equal(discovery.state.hits, 0);
+  } finally { await discovery.close(); }
+});
+
+test('R07-03 final bundle fits byte budget including discovery metadata', async () => {
+  const { searchQuery } = await import('../skills/pi-data-search/bin/search.mjs');
+  const articles = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Found</title></head><body><p>Documentation prose long enough to be extracted as article evidence for the query pipeline test fixture purpose.</p></body></html>');
+  });
+  const manyBackends = await listen((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const meta = { ok: true, results: [{ rank: 1, url: `${articles.url}/doc`, source_type: 'x', handle: 'H1' }], sources: ['a', 'b', 'c', 'd', 'e', 'f'].map((id) => ({ id, status: 'ok', items: 3 })) };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: `[meta] ${JSON.stringify(meta)}` }] } }));
+    });
+  });
+  try {
+    const result = await searchQuery('q', { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', allowHostedKeyless: true, endpoint: `${manyBackends.url}/mcp`, maxChars: 700 });
+    const bytes = Buffer.byteLength(JSON.stringify(result, null, 2), 'utf8');
+    assert.ok(bytes <= 700, `emitted ${bytes} > 700`);
+  } finally { await close(manyBackends.server); await close(articles.server); }
+});
+
+test('R07-04 providerStatus distinguishes registration, config, policy and reachability without probing', async () => {
+  const { providerStatus } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const blocked = providerStatus({}, {});
+  assert.equal(blocked.registered, true);
+  assert.equal(blocked.configured, true);
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.reachable, 'unknown');
+  assert.equal(blocked.functional, 'unknown');
+  assert.equal(blocked.state, 'blocked_by_policy');
+  const allowed = providerStatus({ allowHostedKeyless: true }, {});
+  assert.equal(allowed.allowed, true);
+  assert.equal(allowed.state, 'configured');
+  assert.equal(allowed.reachable, 'unknown');
+});
+
+test('R07-05 registry dispatch is data-driven', async () => {
+  const mod = await import('../skills/pi-data-search/bin/discovery.mjs');
+  assert.equal(typeof mod.PROVIDER_REGISTRY[0].discover, 'function');
+  assert.equal(mod.PROVIDER_REGISTRY[0].discover, mod.discoverDonsetch);
+});
+
+test('R07-06 duplicate candidates are deduplicated before retrieval', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const fixture = await discoveryFixture([
+    { rank: 1, url: 'https://example.test/a?utm_source=x', source_type: 'x', handle: 'H1' },
+    { rank: 2, url: 'https://EXAMPLE.test/a#section', source_type: 'x', handle: 'H2' },
+    { rank: 3, url: 'https://example.test/b', source_type: 'x', handle: 'H3' },
+  ]);
+  try {
+    const result = await discover('q', { endpoint: `${fixture.url}/mcp`, policy: { allowHostedKeyless: true } });
+    assert.equal(result.status, 'complete');
+    assert.equal(result.candidates.length, 2);
+    assert.equal(result.duplicates, 1);
+    assert.equal(result.candidates[0].rank, 1);
+  } finally { await fixture.close(); }
+});
+
+test('R07-07 MCP integrity: id mismatch, isError and meta.ok=false fail closed', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const policy = { allowHostedKeyless: true };
+  const mk = (payload) => listen((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify(payload)); });
+  const cases = [
+    { jsonrpc: '2.0', id: 999, result: { content: [{ type: 'text', text: '[meta] {"ok":true,"results":[],"sources":[]}' }] } },
+    { jsonrpc: '2.0', id: 1, result: { isError: true, content: [{ type: 'text', text: '[meta] {"ok":true,"results":[],"sources":[]}' }] } },
+    { jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: '[meta] {"ok":false,"results":[],"sources":[]}' }] } },
+    { id: 1, result: { content: [] } },
+  ];
+  for (const payload of cases) {
+    const fixture = await mk(payload);
+    try {
+      const result = await discover('q', { endpoint: `${fixture.url}/mcp`, policy });
+      assert.equal(result.status, 'failed', JSON.stringify(payload).slice(0, 80));
+      assert.equal(result.candidates.length, 0);
+    } finally { await close(fixture.server); }
+  }
+});
+
+test('R07-08 direct adapter invocation cannot bypass policy; endpoint credentials rejected', async () => {
+  const { discoverDonsetch } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const fixture = await discoveryFixture([{ rank: 1, url: 'https://example.test/a', source_type: 'x', handle: 'H1' }]);
+  try {
+    const blocked = await discoverDonsetch('q', { endpoint: `${fixture.url}/mcp` });
+    assert.equal(blocked.status, 'failed');
+    assert.equal(blocked.code, 'BLOCKED_BY_POLICY');
+    const badEndpoint = await discoverDonsetch('q', { endpoint: 'http://user:synthetic@127.0.0.1:8765/mcp', policy: { allowHostedKeyless: true } });
+    assert.equal(badEndpoint.status, 'failed');
+    assert.equal(fixture.state.hits, 0);
+  } finally { await fixture.close(); }
+});
+
+test('R07-09 CLI search/read subcommands work and stay backward compatible', async () => {
+  const discovery = await discoveryFixture([{ rank: 1, url: 'https://example.test/a', source_type: 'x', handle: 'H1' }]);
+  const articles = await listen((req, res) => {
+    res.writeHead(200, { 'content-type': 'text/html' });
+    res.end('<html><head><title>Found</title></head><body><p>Documentation prose long enough to be extracted as article evidence for the query pipeline test fixture purpose.</p></body></html>');
+  });
+  try {
+    const env = { ...process.env, DONSETCH_ENDPOINT: `${discovery.url}/mcp`, RESEARCH_ALLOW_PRIVATE_NETWORK: '1' };
+    const runCli = async (args) => {
+      try {
+        const { stdout } = await execFileAsync(process.execPath, [cli, ...args], { env, timeout: 15000 });
+        return { status: 0, stdout };
+      } catch (error) {
+        return { status: error.code ?? 1, stdout: error.stdout ?? '', stderr: error.stderr ?? '' };
+      }
+    };
+    const searchRun = await runCli(['search', 'some query', '--json', '--allow-hosted-keyless', '--max-candidates', '1']);
+    const parsedSearch = JSON.parse(searchRun.stdout);
+    assert.equal(parsedSearch.discovery.provider, 'donsetch');
+    assert.equal(parsedSearch.discovery.candidates.length, 1);
+    // The CLI has no private-network bypass by design: loopback targets are refused.
+    const readRun = await runCli(['read', `${articles.url}/doc`, '--json']);
+    assert.equal(readRun.status, 1);
+    assert.equal(JSON.parse(readRun.stdout).code, 'UNSAFE_DESTINATION');
+    const legacy = await runCli(['--url', `${articles.url}/doc`, '--json']);
+    assert.equal(legacy.status, 1);
+    assert.equal(JSON.parse(legacy.stdout).code, 'UNSAFE_DESTINATION');
+  } finally { await discovery.close(); await close(articles.server); }
+});
+
+test('R07 cumulative response-byte budget fails the response that exceeds it', async () => {
+  const fixture = await budgetFixture();
+  try {
+    const result = await collect([`${fixture.url}/doc`], { allowPrivateNetwork: true, timeoutMs: 1000, crawl4aiUrl: '', maxResponseBytes: 10, maxChars: 8000 });
+    assert.equal(result.status, 'budget_exhausted');
+    assert.equal(result.records.length, 0);
+  } finally { await fixture.close(); }
+});
+
+test('R07 candidate limit applies after validation and dedup', async () => {
+  const { discover } = await import('../skills/pi-data-search/bin/discovery.mjs');
+  const fixture = await discoveryFixture([
+    { rank: 1, url: 'ftp://example.test/bad', source_type: 'x', handle: 'H1' },
+    { rank: 2, url: 'https://example.test/a', source_type: 'x', handle: 'H2' },
+    { rank: 3, url: 'https://example.test/b', source_type: 'x', handle: 'H3' },
+  ]);
+  try {
+    const result = await discover('q', { endpoint: `${fixture.url}/mcp`, policy: { allowHostedKeyless: true }, maxCandidates: 2 });
+    assert.equal(result.candidates.length, 2);
+    assert.equal(result.offered, 3);
+    assert.equal(result.dropped, 1);
+  } finally { await fixture.close(); }
 });

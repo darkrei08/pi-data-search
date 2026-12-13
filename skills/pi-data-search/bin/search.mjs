@@ -1,20 +1,24 @@
 #!/usr/bin/env node
 
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
+import { realpathSync, readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import * as http from 'node:http';
 import * as https from 'node:https';
 import { isIP } from 'node:net';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createBudget, resolveAllowHostedKeyless, serializedBytes } from './budget.mjs';
+import { discover, PROVIDER_REGISTRY, providerStatus } from './discovery.mjs';
+import { redactUrl, redactText } from './security.mjs';
+
+export { redactUrl, redactText };
 
 const DEFAULT_MAX_BYTES = 2_000_000;
 const DEFAULT_TIMEOUT_MS = 10_000;
 const DNS_TIMEOUT_MS = 2_000;
 const MAX_REDIRECTS = 5;
 const TRACKING_PARAMS = new Set(['fbclid', 'gclid', 'ref', 'referrer']);
-// Values of these query parameters are masked in citations; the parameter name stays visible.
-const SENSITIVE_PARAMS = new Set(['access_token', 'token', 'api_key', 'apikey', 'api-key', 'api_token', 'x-api-key', 'key', 'access-key', 'access_key', 'secret', 'client_secret', 'password', 'passwd', 'auth', 'authorization', 'session', 'sessionid', 'sig', 'signature', 'id_token', 'refresh_token', 'code', 'auth_code', 'access_code', 'session_token']);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 // A gated destination is an access decision, not a provider outage: escalate no further.
 export const GATED_STATUSES = new Set([401, 403, 407, 429]);
@@ -131,7 +135,8 @@ function isLocalHostname(hostname) {
 
 // Resolves once and returns the addresses every later connection is pinned to, so a second
 // DNS answer cannot redirect the request. Empty, malformed or mixed answers fail closed.
-async function resolveDestination(url, { allowPrivateNetwork = false, lookupImpl = dnsLookup, timeoutMs } = {}) {
+async function resolveDestination(url, { allowPrivateNetwork = false, lookupImpl = dnsLookup, timeoutMs, signal } = {}) {
+  if (url.username || url.password) throw errorWithCode('UNSAFE_DESTINATION', 'destination must not embed credentials');
   const host = url.hostname.replace(/^\[|\]$/g, '');
   const literal = isIP(host);
   let entries;
@@ -141,14 +146,23 @@ async function resolveDestination(url, { allowPrivateNetwork = false, lookupImpl
     if (timeoutMs !== undefined && timeoutMs <= 0) throw errorWithCode('TIMEOUT', `dns lookup timed out: ${url.hostname}`);
     let timer;
     let timedOut = false;
+    let aborted = false;
+    let onAbort;
     try {
+      const abortPromise = signal ? new Promise((_, reject) => {
+        onAbort = () => { aborted = true; reject(errorWithCode('CANCELLED', 'research cancelled')); };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener('abort', onAbort, { once: true });
+      }) : new Promise(() => {});
       entries = await Promise.race([
         lookupImpl(host, { all: true, verbatim: true }),
         new Promise((resolve) => { timer = setTimeout(() => { timedOut = true; resolve(null); }, Math.min(DNS_TIMEOUT_MS, timeoutMs > 0 ? timeoutMs : DNS_TIMEOUT_MS)); }),
+        abortPromise,
       ]);
     } catch {
+      if (aborted || signal?.aborted) throw signal?.reason?.code === 'TIMEOUT' ? errorWithCode('TIMEOUT', 'dns lookup timed out') : errorWithCode('CANCELLED', 'research cancelled');
       throw errorWithCode('DNS_FAILED', `dns lookup failed: ${url.hostname}`);
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); }
     if (timedOut) throw errorWithCode('TIMEOUT', `dns lookup timed out: ${url.hostname}`);
   }
   if (!Array.isArray(entries) || entries.length === 0) throw errorWithCode('UNSAFE_DESTINATION', `destination did not resolve: ${url.hostname}`);
@@ -186,24 +200,8 @@ export function canonicalizeUrl(value) {
   return url.toString();
 }
 
-function redactUrl(value) {
-  const url = new URL(value);
-  url.username = '';
-  url.password = '';
-  for (const key of [...new Set(url.searchParams.keys())]) {
-    if (!SENSITIVE_PARAMS.has(key.toLowerCase())) continue;
-    const count = url.searchParams.getAll(key).length;
-    url.searchParams.delete(key);
-    for (let index = 0; index < count; index++) url.searchParams.append(key, '<redacted>');
-  }
-  return url.toString();
-}
 
 // Provider titles are free text: mask credential parameters in any URL they embed.
-function redactText(value) {
-  const urlsMasked = value.replace(/https?:\/\/[^\s"'<>]+/gi, (candidate) => { try { return redactUrl(candidate); } catch { return candidate; } });
-  return urlsMasked.replace(/([?&][A-Za-z0-9_-]*=)[^&\s"'<>]+/g, (match, prefix) => SENSITIVE_PARAMS.has(prefix.slice(1, -1).toLowerCase()) ? `${prefix}<redacted>` : match);
-}
 
 export function classifySource(value) {
   const host = parseHttpUrl(value).hostname.toLowerCase();
@@ -268,17 +266,53 @@ export function deduplicate(records) {
   return [...new Set(byKey.values())];
 }
 
+// Intent ranking (PDS09-C): stable, score-only reordering of retrieved records.
+// Signals come from the query plus each record's own URL/title/text; no new
+// network or provider knowledge. Equal scores keep discovery order.
+export function rankRecords(records, query) {
+  if (typeof query !== 'string' || !query.trim()) return records;
+  const lower = query.toLowerCase();
+  const slug = lower.match(/(?:github\.com\/|^|\s)([\w.-]+)\/([\w.-]+)/)?.slice(1);
+  const version = lower.match(/\d+\.\d+(?:\.\d+)?/)?.[0];
+  const wantsDocs = Boolean(version) || /\b(docs?|documentation|api reference)\b/.test(lower);
+  const scored = records.map((record, index) => {
+    let score = 0;
+    let host = '';
+    let path = '';
+    try { const u = new URL(record.citation?.url || record.url || ''); host = u.hostname; path = u.pathname.toLowerCase(); } catch { /* unparseable: URL signals stay 0 */ }
+    const haystack = `${record.citation?.url || record.url || ''} ${record.title || ''} ${(record.text || '').slice(0, 4000)}`.toLowerCase();
+    if (slug && host === 'github.com' && path.startsWith(`/${slug[0]}/${slug[1]}`)) score += 100;
+    if (version && haystack.includes(version)) score += 80;
+    if (wantsDocs && (host.startsWith('docs.') || path.includes('/docs/'))) score += 30;
+    return { record, index, score };
+  });
+  if (!scored.some(({ score }) => score > 0)) return records;
+  return scored.sort((a, b) => b.score - a.score || a.index - b.index).map(({ record }) => record);
+}
+
+function serializedLength(value) {
+  return JSON.stringify(String(value)).length - 2;
+}
+
 export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {}) {
   const result = [];
   let remaining = Math.max(0, Number(maxChars) || 0);
   let truncated = false;
-  for (const record of records.slice(0, Math.max(0, Number(maxResults) || 0))) {
+  const sliced = records.slice(0, Math.max(0, Number(maxResults) || 0));
+  for (let index = 0; index < sliced.length; index += 1) {
+    const record = sliced[index];
     if (remaining <= 0) break; // omitted already reports the dropped records
     // Fixed identity fields count against the same output budget as titles and text.
-    const fixedCost = (typeof record.url === 'string' ? record.url.length : 0)
-      + (typeof record.citation?.url === 'string' ? record.citation.url.length : 0)
-      + (Array.isArray(record.duplicateUrls) ? record.duplicateUrls.join('').length : 0)
-      + (record.attempts ? JSON.stringify(record.attempts).length : 0);
+    // Serialized skeleton cost: every field except title/text bodies counts, not only URLs.
+    let fixedCost;
+    try {
+      const skeleton = { ...record, text: '' };
+      if (record.title !== undefined) skeleton.title = '';
+      if (record.citation?.title !== undefined) skeleton.citation = { ...record.citation, title: '' };
+      fixedCost = JSON.stringify(skeleton).length;
+    } catch {
+      fixedCost = Number.MAX_SAFE_INTEGER;
+    }
     if (fixedCost > remaining) continue; // fixed fields alone exceed the budget: omit this record
     remaining -= fixedCost;
     // Titles are duplicated in citation.title, so both copies count against the budget.
@@ -286,18 +320,52 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
     const hasCitationTitle = typeof record.citation?.title === 'string';
     const rawTitle = hasTitle ? normalizeText(record.title) : hasCitationTitle ? normalizeText(record.citation.title) : '';
     const titleCopies = (hasTitle ? 1 : 0) + (hasCitationTitle ? 1 : 0);
-    const titleClipped = rawTitle.length * titleCopies > remaining;
-    const title = titleClipped ? rawTitle.slice(0, Math.max(0, Math.floor(remaining / Math.max(1, titleCopies)))) : rawTitle;
-    remaining -= title.length * titleCopies;
+    const titleSerialized = serializedLength(rawTitle);
+    const titleClipped = titleSerialized * titleCopies > remaining;
+    let title = rawTitle;
+    if (titleClipped) {
+      const estimate = Math.floor((rawTitle.length * remaining) / Math.max(1, titleSerialized * titleCopies));
+      title = rawTitle.slice(0, Math.max(0, estimate));
+      while (title.length > 0 && serializedLength(title) * titleCopies > remaining) title = title.slice(0, -1);
+    }
+    remaining -= serializedLength(title) * titleCopies;
     const text = normalizeText(record.text);
-    const clipped = text.length > remaining;
-    const nextText = clipped ? (remaining > 0 ? `${text.slice(0, Math.max(0, remaining - 1))}…` : '') : text;
+    const textSerialized = serializedLength(text);
+    // Fair share: when more records follow, clip this text to an equal
+    // share of the remaining budget instead of letting the first record
+    // fill it entirely and starve later evidence.
+    const recordsLeft = sliced.length - index;
+    const textBudget = recordsLeft > 1 ? Math.floor(remaining / recordsLeft) : remaining;
+    const clipped = textSerialized > textBudget;
+    let nextText = text;
+    if (clipped) {
+      if (textBudget <= 0) nextText = '';
+      else {
+        const estimate = Math.floor((text.length * textBudget) / Math.max(1, textSerialized));
+        // Numbers preservation (PDS09-D/q7): conflicting counts usually sit deep
+        // in the text (e.g. GitHub star counts past the nav boilerplate). When
+        // clipping, append up to 6 distinct formatted numbers from the dropped
+        // tail so a clipped record never silently loses its counts.
+        let appendix = '';
+        if (textBudget > 120) {
+          const seen = new Set();
+          for (const m of text.slice(Math.max(0, estimate - 1)).matchAll(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d+\.\d+\b|\b\d{4,}\b/g)) {
+            if (!seen.has(m[0])) seen.add(m[0]);
+            if (seen.size >= 6) break;
+          }
+          if (seen.size) appendix = ` …[numbers: ${[...seen].join(', ')}]`;
+        }
+        const sliceBudget = Math.max(0, textBudget - serializedLength(appendix));
+        nextText = `${text.slice(0, Math.max(0, estimate - 1 - appendix.length))}${appendix || '…'}`;
+        while (nextText.length > 1 && serializedLength(nextText) > textBudget) nextText = `${nextText.slice(0, Math.max(0, nextText.length - 2 - appendix.length))}${appendix || '…'}`;
+      }
+    }
     const bounded = { ...record, text: nextText };
     if (hasTitle) bounded.title = title;
     if (hasCitationTitle) bounded.citation = { ...record.citation, title };
     result.push(bounded);
-    remaining -= nextText.length;
-    truncated ||= clipped;
+    remaining -= serializedLength(nextText);
+    truncated ||= clipped || titleClipped;
   }
   return { records: result, truncated, omitted: Math.max(0, records.length - result.length) };
 }
@@ -355,6 +423,8 @@ function classifyHtml({ html, text, title }) {
   if (imperativeHits >= 1 && (imperativeCount >= 2 || [/verify you are human/i, /enable javascript and cookies/i, /checking your browser/i].some((pattern) => pattern.test(text.slice(0, 300))))) return 'challenge';
   if (text.length < 400 && /(\bcaptcha\b[^.!?\n]{0,30}\b(required|verify|complete|solve)\b|\b(complete|verify|solve)\b[^.!?\n]{0,30}\bcaptcha\b)/i.test(text)) return 'challenge';
   if (CHALLENGE_WEAK.test(text) && text.length < 600 && (/<form/i.test(html) || /id=["']?(root|app|__next|svelte)/i.test(html) || challengeMarkers)) return 'challenge';
+  // Challenge markup alone is a gate even without challenge wording in visible text.
+  if (/cf-challenge|challenge-platform|_cf_chl|turnstile/i.test(html)) return 'challenge';
   if (/\b(loading|please wait)\b/i.test(text) && text.length < 60 && looksLikeShell) return 'js-shell';
   // htmlText includes the <title>: a shell whose only text is its title has no body content.
   const bodyText = title ? normalizeText(text.replace(title, '')) : text;
@@ -372,6 +442,7 @@ function assertNotGate(text, title = '') {
   const kind = classifyHtml({ html: '', text, title });
   if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'provider returned a challenge page');
   if (kind === 'login-wall') throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
+  if (/^\s*access denied\b/i.test(title.trim()) || /^\s*access denied\b/i.test(text.trim())) throw errorWithCode('GATED_DESTINATION', 'provider returned an access-denied page');
   if (text.length < 600 && /(sign in|log in|authentication required)/i.test(title) && LOGIN_PATTERN.test(text)) throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
   if (text.length < 400 && /^(authentication required|sign in|log in|login required|access denied|unauthorized)\b/i.test(text.trim())) throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
   if (text.length < 400 && /\b(log in|sign in)\s+(to\s+)?(continue|access|view|download|proceed|read|comment|post|with|using|via)\b/i.test(text.slice(0, 200))) throw errorWithCode('GATED_DESTINATION', 'provider returned an authentication page');
@@ -441,7 +512,7 @@ function transportError(error) {
 
 // node:http(s) with the validated addresses pinned in `lookup`: the URL hostname still supplies
 // the Host header and TLS SNI, and certificates are still validated against it.
-function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
+function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal, onBytes }) {
   return new Promise((resolve, reject) => {
     if (timeoutMs <= 0) { reject(errorWithCode('TIMEOUT', 'request timed out')); return; }
     const client = url.protocol === 'https:' ? https : http;
@@ -471,6 +542,7 @@ function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
       res.on('data', (chunk) => {
         size += chunk.length;
         if (size > maxBytes) {
+          onBytes?.(size);
           res.destroy();
           // A binary document over the size limit is unsupported, not a provider outage.
           const headParts = [];
@@ -499,9 +571,18 @@ function pinnedRequest(url, init, { addresses, timeoutMs, maxBytes, signal }) {
   });
 }
 
-async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = DEFAULT_MAX_BYTES, allowPrivateNetwork = false, lookupImpl = dnsLookup, pinnedAddresses } = {}) {
+async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxBytes = DEFAULT_MAX_BYTES, allowPrivateNetwork = false, lookupImpl = dnsLookup, pinnedAddresses, signal, deadlineAt, onResponseBytes } = {}) {
+  if (signal?.aborted) throw errorWithCode('CANCELLED', 'research cancelled');
+  if (deadlineAt !== null && deadlineAt !== undefined) {
+    const remaining = deadlineAt - performance.now();
+    if (remaining <= 0) throw errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted');
+    timeoutMs = Math.min(timeoutMs, remaining);
+  }
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) controller.abort();
+  else signal?.addEventListener('abort', onExternalAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(errorWithCode('TIMEOUT', 'request timed out')), timeoutMs);
   const deadline = Date.now() + timeoutMs;
   // Addresses validated for an origin are reused across its redirect hops (no TOCTOU re-resolution).
   const addressCache = new Map(pinnedAddresses || []);
@@ -516,16 +597,17 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
       const trusted = trustedOrigin !== null && current.origin === trustedOrigin;
       let addresses = addressCache.get(current.origin);
       if (!addresses) {
-        addresses = await resolveDestination(current, { allowPrivateNetwork: trusted, lookupImpl, timeoutMs: deadline - Date.now() });
+        addresses = await resolveDestination(current, { allowPrivateNetwork: trusted, lookupImpl, timeoutMs: deadline - Date.now(), signal: controller.signal });
         addressCache.set(current.origin, addresses);
       }
-      const response = await pinnedRequest(current, currentInit, { addresses, timeoutMs: deadline - Date.now(), maxBytes, signal: controller.signal });
+      const response = await pinnedRequest(current, currentInit, { addresses, timeoutMs: deadline - Date.now(), maxBytes, signal: controller.signal, onBytes: onResponseBytes });
       if (GATED_STATUSES.has(response.status)) throw errorWithCode('GATED_DESTINATION', `HTTP ${response.status}: destination requires authorization`);
       if (REDIRECT_STATUSES.has(response.status)) {
         const location = response.headers.get('location');
         if (!location) throw errorWithCode('BAD_REDIRECT', `HTTP ${response.status} without a location from ${safeOrigin(current)}`);
         let next;
         try { next = new URL(location, current); } catch { throw errorWithCode('BAD_REDIRECT', `malformed redirect from ${safeOrigin(current)}`); }
+        if (next.username || next.password) throw errorWithCode('UNSAFE_DESTINATION', 'destination must not embed credentials');
         if (!/^https?:$/.test(next.protocol)) throw errorWithCode('UNSAFE_DESTINATION', 'redirect must stay on http or https');
         if (current.protocol === 'https:' && next.protocol === 'http:') throw errorWithCode('UNSAFE_DESTINATION', 'redirect would downgrade https to http');
         // A provider endpoint only follows its own origin; never send its credentials or body elsewhere.
@@ -543,22 +625,30 @@ async function request(url, init = {}, { timeoutMs = DEFAULT_TIMEOUT_MS, maxByte
         continue;
       }
       if (response.status < 200 || response.status >= 300) throw errorWithCode('HTTP_ERROR', `HTTP ${response.status} from ${safeOrigin(current)}`);
+      if (onResponseBytes?.(Buffer.byteLength(response.body ?? '', 'utf8')) === false) throw errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted');
       return { response, body: response.body };
     }
     throw errorWithCode('TOO_MANY_REDIRECTS', `too many redirects (more than ${MAX_REDIRECTS}) from ${safeOrigin(url)}`);
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
-function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays, updatedAt = null }) {
+function providerRecord({ url, provider, title, text, retrievedAt, maxAgeDays, updatedAt = null, requestedUrl = null }) {
   // Every identity field is masked, not only the citation: an empty title falls back to the URL.
-  const canonicalUrl = redactUrl(canonicalizeUrl(url));
+  const rawCanonical = canonicalizeUrl(url);
+  const canonicalUrl = redactUrl(rawCanonical);
   const displayTitle = redactText(normalizeText(title) || canonicalUrl);
+  let redirectProvenance = {};
+  try {
+    if (requestedUrl && canonicalizeUrl(requestedUrl) !== rawCanonical) redirectProvenance = { requestedUrl: redactUrl(canonicalizeUrl(requestedUrl)) };
+  } catch { redirectProvenance = {}; }
   return {
     url: canonicalUrl,
     title: displayTitle,
-    text: normalizeText(text),
+    text: redactText(normalizeText(text)),
+    ...redirectProvenance,
     provider,
     sourceType: classifySource(canonicalUrl),
     retrievedAt,
@@ -596,7 +686,7 @@ function crawlPayload(payload, requestedUrl) {
     if (!entry || typeof entry.url !== 'string') return false;
     try { return canonicalizeUrl(entry.url) === wanted; } catch { return false; }
   });
-  const item = matched || (candidates.length === 1 && !candidates[0]?.url ? candidates[0] : null);
+  const item = matched;
   if (!item) throw errorWithCode('URL_MISMATCH', 'crawl4ai returned a different source URL');
   if (GATED_STATUSES.has(item.status_code)) throw errorWithCode('GATED_DESTINATION', 'crawl4ai result is gated');
   if (item.success === false) throw errorWithCode('PROVIDER_FAILED', 'crawl4ai reported an unsuccessful result');
@@ -611,7 +701,7 @@ function crawlPayload(payload, requestedUrl) {
     if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'crawl4ai result is a challenge page');
   }
   if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'crawl4ai returned no text');
-  return { url: matched ? item.url : requestedUrl, title: item.title || item.metadata?.title || '', text };
+  return { url: item.url, title: item.title || item.metadata?.title || '', text };
 }
 
 async function fetchHttp(url, options) {
@@ -638,7 +728,7 @@ async function fetchHttp(url, options) {
     if (jsonError(jsonPayload) || entries.some((entry) => jsonError(entry))) throw errorWithCode('PROVIDER_FAILED', 'http JSON response is an application-level error');
     const text = payloadText(jsonPayload);
     if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'http JSON response carried no text');
-    return providerRecord({ url: finalUrl, provider: 'http', title: jsonPayload?.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays, updatedAt });
+    return providerRecord({ url: finalUrl, provider: 'http', title: jsonPayload?.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays, updatedAt, requestedUrl: url });
   }
   const title = htmlTitle(body);
   const text = htmlText(body);
@@ -648,7 +738,7 @@ async function fetchHttp(url, options) {
   if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'destination returned a challenge page');
   if (kind === 'js-shell') throw errorWithCode('JS_SHELL', 'destination returned an empty JavaScript shell');
   if (kind === 'empty') throw errorWithCode('EMPTY_CONTENT', 'http returned no readable text');
-  return providerRecord({ url: finalUrl, provider: 'http', title, text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays, updatedAt });
+  return providerRecord({ url: finalUrl, provider: 'http', title, text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays, updatedAt, requestedUrl: url });
 }
 
 async function fetchCrawl4ai(url, options) {
@@ -675,7 +765,6 @@ async function fetchPlaywright(url, options) {
   if (GATED_STATUSES.has(payload.status_code)) throw errorWithCode('GATED_DESTINATION', 'playwright result is gated');
   if (jsonGate(payload)) throw errorWithCode('GATED_DESTINATION', 'playwright result is gated');
   if ((Number.isFinite(Number(payload.status_code)) && Number(payload.status_code) >= 400) || payload.error || payload.success === false) throw errorWithCode('PROVIDER_FAILED', 'playwright reported an error');
-  if (payload.url && canonicalizeUrl(payload.url) !== canonicalizeUrl(url)) throw errorWithCode('URL_MISMATCH', 'playwright returned a different source URL');
   const text = typeof payload.text === 'string' ? payload.text : typeof payload.markdown === 'string' ? payload.markdown : '';
   if (typeof payload.html === 'string') {
     const kind = classifyHtml({ html: payload.html, text, title: payload.title || '' });
@@ -683,6 +772,10 @@ async function fetchPlaywright(url, options) {
     if (kind === 'challenge') throw errorWithCode('CHALLENGE_PAGE', 'playwright result is a challenge page');
   }
   if (!text.trim()) throw errorWithCode('EMPTY_CONTENT', 'playwright returned no text');
+  assertNotGate(text, payload.title || '');
+  let sourceMatches = false;
+  try { sourceMatches = typeof payload.url === 'string' && payload.url.trim() !== '' && canonicalizeUrl(payload.url) === canonicalizeUrl(url); } catch { sourceMatches = false; }
+  if (!sourceMatches) throw errorWithCode('URL_MISMATCH', 'playwright returned no matching source URL');
   return providerRecord({ url, provider: 'playwright', title: payload.title || '', text, retrievedAt: new Date().toISOString(), maxAgeDays: options.maxAgeDays });
 }
 
@@ -698,7 +791,23 @@ export async function fetchResearch(url, overrides = {}) {
     // Trusted-endpoint and test-only exemption. There is deliberately no environment bypass.
     allowPrivateNetwork: overrides.allowPrivateNetwork ?? false,
     lookupImpl: overrides.lookupImpl ?? dnsLookup,
+    signal: overrides.signal ?? null,
+    deadlineAt: overrides.deadlineAt ?? null,
+    maxAttemptsRemaining: overrides.maxAttemptsRemaining,
+    onResponseBytes: overrides.budget ? (count) => { overrides.budget.recordResponseBytes(count); return overrides.budget.responseBytes < overrides.budget.maxResponseBytes; } : overrides.onResponseBytes,
+    budget: overrides.budget ?? null,
   };
+  if (options.signal?.aborted) {
+    const error = errorWithCode('CANCELLED', 'research cancelled');
+    error.attempts = [{ provider: 'http', code: 'CANCELLED', error: safeFailureDescription(error) }];
+    throw error;
+  }
+  if (options.deadlineAt !== null && performance.now() >= options.deadlineAt) {
+    const error = errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted');
+    error.attempts = [{ provider: 'http', code: 'BUDGET_EXHAUSTED', error: safeFailureDescription(error) }];
+    throw error;
+  }
+  if (options.deadlineAt !== null) options.timeoutMs = Math.min(options.timeoutMs, Math.max(1, options.deadlineAt - performance.now()));
   const startedAt = Date.now();
   let pinnedAddresses;
   try {
@@ -708,27 +817,46 @@ export async function fetchResearch(url, overrides = {}) {
     const batchCache = overrides.pinnedAddressCache instanceof Map ? overrides.pinnedAddressCache : null;
     let addresses = batchCache?.get(parsed.origin);
     if (!addresses) {
-      addresses = await resolveDestination(parsed, { allowPrivateNetwork: options.allowPrivateNetwork, lookupImpl: options.lookupImpl, timeoutMs: options.timeoutMs });
+      addresses = await resolveDestination(parsed, { allowPrivateNetwork: options.allowPrivateNetwork, lookupImpl: options.lookupImpl, timeoutMs: options.timeoutMs, signal: options.signal });
       batchCache?.set(parsed.origin, addresses);
     }
     pinnedAddresses = new Map([[parsed.origin, addresses]]);
   } catch (error) {
+    const budgetCode = options.signal?.aborted ? 'CANCELLED' : (options.deadlineAt !== null && options.deadlineAt - performance.now() <= 5 ? 'BUDGET_EXHAUSTED' : null);
+    if (budgetCode) error.code = budgetCode;
     error.attempts = [{ provider: 'http', code: error.code || 'INVALID_DESTINATION', error: safeFailureDescription(error) }];
     throw error;
   }
   // The per-request deadline covers validation DNS plus the http body reads.
   const httpOptions = { ...options, timeoutMs: Math.max(1, options.timeoutMs - (Date.now() - startedAt)), pinnedAddresses };
   const attempts = [];
+  let attemptsStarted = 0;
   let stopped = null;
   for (const [provider, fn] of [['http', fetchHttp], ['crawl4ai', fetchCrawl4ai], ['playwright', fetchPlaywright]]) {
+    if (typeof options.maxAttemptsRemaining === 'number' && attemptsStarted >= options.maxAttemptsRemaining) break;
+    if (options.signal?.aborted) { const error = errorWithCode('CANCELLED', 'research cancelled'); attempts.push({ provider, code: 'CANCELLED', error: safeFailureDescription(error) }); stopped = error; break; }
+    if (options.deadlineAt !== null && performance.now() >= options.deadlineAt) { const error = errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted'); attempts.push({ provider, code: 'BUDGET_EXHAUSTED', error: safeFailureDescription(error) }); stopped = error; break; }
+    if (options.budget?.exhausted()) { const error = errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted'); attempts.push({ provider, code: 'BUDGET_EXHAUSTED', error: safeFailureDescription(error) }); stopped = error; break; }
+    attemptsStarted += 1;
     try {
-      const record = await fn(url, provider === 'http' ? httpOptions : options);
+      const baseOptions = provider === 'http' ? httpOptions : options;
+      const attemptOptions = options.deadlineAt !== null ? { ...baseOptions, timeoutMs: Math.min(baseOptions.timeoutMs, Math.max(1, options.deadlineAt - performance.now())) } : baseOptions;
+      const record = await fn(url, attemptOptions);
+      if (options.deadlineAt !== null && performance.now() >= options.deadlineAt) throw errorWithCode('BUDGET_EXHAUSTED', 'research budget exhausted');
       if (!record.text) throw errorWithCode('EMPTY_CONTENT', `${provider} returned no text`);
       assertNotGate(record.text, record.title);
       return { record, attempts };
     } catch (error) {
-      attempts.push({ provider, code: error.code || 'PROVIDER_FAILED', error: safeFailureDescription(error) });
+      const budgetCode = error.code === 'BUDGET_EXHAUSTED' ? 'BUDGET_EXHAUSTED' : options.signal?.aborted ? 'CANCELLED' : (options.deadlineAt !== null && options.deadlineAt - performance.now() <= 5 ? 'BUDGET_EXHAUSTED' : null);
+      const effective = budgetCode ? errorWithCode(budgetCode, budgetCode === 'CANCELLED' ? 'research cancelled' : 'research budget exhausted') : error;
+      attempts.push({ provider, code: effective.code || 'PROVIDER_FAILED', error: safeFailureDescription(effective) });
+      if (budgetCode) { stopped = effective; break; }
       if (STOP_CODES.has(error.code)) { stopped = error; break; }
+      if (provider === 'http') {
+        let pathname = '';
+        try { pathname = new URL(url).pathname; } catch { pathname = ''; }
+        if (/\.(pdf|docx?|xlsx?|pptx?|odt|ods|odp|epub|rtf|zip|tar|gz|bz2|xz|7z|rar|exe|dmg|iso|bin)$/i.test(pathname)) { stopped = errorWithCode('UNSUPPORTED_FORMAT', 'binary document is not escalated to browser providers'); break; }
+      }
     }
   }
   const error = new Error(stopped ? `${STOP_ERROR_NAMES[stopped.code] || 'unsafe_destination'}: ${safeOrigin(url)}` : `provider_unavailable: ${safeOrigin(url)}`);
@@ -764,18 +892,148 @@ function safeFailureDescription(error) {
 }
 
 export async function collect(urls, options = {}) {
-  const records = [];
-  const failures = [];
+  const budget = options.budget ?? createBudget(options);
+  const maxAttempts = budget.maxAttempts;
+  const maxUrls = Number.isSafeInteger(options.maxUrls) && options.maxUrls >= 0 ? options.maxUrls : urls.length;
+  // Bounded worker pool (#10): default 1 = sequential, contract-identical.
+  // Outcomes are stored by input index so records/failures order never depends
+  // on completion order. Attempts accounting is updated synchronously on settle;
+  // in-flight calls may cumulatively overshoot maxAttempts by at most
+  // concurrency-1 (each call still gates itself by maxAttemptsRemaining).
+  const concurrency = Number.isSafeInteger(options.concurrency) ? Math.min(16, Math.max(1, options.concurrency)) : 1;
+  const outcomes = new Array(urls.length);
   const pinnedAddressCache = new Map();
-  for (const url of urls) {
-    try {
-      const { record, attempts } = await fetchResearch(url, { ...options, pinnedAddressCache });
-      // A later provider answering does not erase the failed attempts before it.
-      records.push({ ...record, attempts });
-    } catch (error) { failures.push({ url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] }); }
+  let attemptsUsed = budget.attemptsUsed;
+  let processed = 0;
+  let nextIndex = 0;
+  let stopReason = null;
+  const worker = async () => {
+    for (;;) {
+      if (nextIndex >= urls.length) return;
+      if (budget.cancelled()) { stopReason ??= 'cancelled'; return; }
+      if (stopReason) return;
+      if (processed >= maxUrls || attemptsUsed >= maxAttempts || budget.exhausted()) { stopReason ??= 'budget_exhausted'; return; }
+      const index = nextIndex++;
+      processed += 1;
+      const url = urls[index];
+      try {
+        const { record, attempts } = await fetchResearch(url, { ...options, budget, pinnedAddressCache, deadlineAt: budget.deadlineAt, signal: budget.signal, maxAttemptsRemaining: maxAttempts - attemptsUsed });
+        // attempts[] holds only failed attempts; the answering provider counts too.
+        attemptsUsed += attempts.length + 1;
+        budget.attemptsUsed = attemptsUsed;
+        // A later provider answering does not erase the failed attempts before it.
+        outcomes[index] = { record: { ...record, attempts } };
+      } catch (error) {
+        attemptsUsed += error.attempts?.length || 0;
+        budget.attemptsUsed = attemptsUsed;
+        outcomes[index] = { failure: { url: safeOrigin(url), code: error.code || 'FETCH_FAILED', attempts: error.attempts || [] } };
+        if (error.code === 'CANCELLED') stopReason ??= 'cancelled';
+        else if (error.code === 'BUDGET_EXHAUSTED' || attemptsUsed >= maxAttempts) stopReason ??= 'budget_exhausted';
+        if (stopReason) return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, urls.length)) }, () => worker()));
+  const records = outcomes.filter((o) => o?.record).map((o) => o.record);
+  const failures = outcomes.filter((o) => o?.failure).map((o) => o.failure);
+  const skipped = urls.length - processed;
+  const deduped = rankRecords(deduplicate(records), options.query);
+  // Operational status is decided before presentation truncation can drop every diagnostic.
+  let status;
+  if (stopReason === 'cancelled' || budget.cancelled()) status = 'cancelled';
+  else if (stopReason === 'budget_exhausted') status = 'budget_exhausted';
+  else if (!deduped.length && failures.length) status = 'failed';
+  else if (!deduped.length && skipped) status = 'budget_exhausted';
+  else if (failures.length || skipped) status = 'partial';
+  else status = 'complete';
+  let code = status === 'cancelled' ? 'CANCELLED' : status === 'budget_exhausted' ? 'BUDGET_EXHAUSTED' : status === 'failed' ? (failures[0]?.code || 'PROVIDER_UNAVAILABLE') : null;
+  if (options.statusOverride) { status = options.statusOverride.status; code = options.statusOverride.code ?? code; }
+  const maxChars = Math.max(0, Number(options.maxChars ?? 12_000) || 0);
+  // One authoritative final serialization budget (R07-03): discovery metadata,
+  // when present, is part of the envelope from the start and is trimmed by the
+  // same final loop, with omittedCandidates accounting.
+  const discoverySource = options.discovery ?? null;
+  const minimalDiscovery = discoverySource ? {
+    ...discoverySource,
+    candidates: [],
+    backends: [],
+    attempts: Array.isArray(discoverySource.attempts) ? discoverySource.attempts.slice(0, 1) : [],
+    omittedCandidates: (discoverySource.omittedCandidates ?? 0) + (discoverySource.candidates?.length ?? 0),
+  } : null;
+  // Sufficiency (PDS09-D): derived verdict from operational signals only.
+  // 'sufficient' requires a complete run with records and nothing omitted;
+  // any dropped/truncated evidence downgrades to 'partial' with reasons.
+  const sufficiencyReasons = [];
+  if (!deduped.length) sufficiencyReasons.push('none');
+  if (failures.length) sufficiencyReasons.push('failures');
+  if (skipped) sufficiencyReasons.push('skipped');
+  const decideSufficiency = (emitted, omittedRecords, truncatedFlag) => {
+    if (!sufficiencyAffordable) return null;
+    if (!emitted) return { verdict: 'insufficient', reasons: [...new Set([...sufficiencyReasons, ...(omittedRecords ? ['omitted'] : []), 'no-records'])] };
+    const reasons = [...sufficiencyReasons];
+    if (omittedRecords) reasons.push('omitted');
+    if (truncatedFlag) reasons.push('truncated');
+    return reasons.length ? { verdict: 'partial', reasons } : { verdict: 'sufficient', reasons: [] };
+  };
+  const base = { records: [], failures: [], truncated: false, omitted: 0, omittedRecords: 0, omittedFailures: 0, skipped, status, code, ...(minimalDiscovery ? { discovery: minimalDiscovery } : {}) };
+  // Sufficiency occupies real budget: reserve its worst-case form in the
+  // allowance (post-loop assignment only shrinks). Omitted entirely when the
+  // minimal envelope leaves no room — tiny budgets stay byte-identical to pre-D.
+  const sufficiencyWorst = { verdict: 'insufficient', reasons: [...new Set([...sufficiencyReasons, 'omitted', 'truncated', 'no-records'])] };
+  const sufficiencyBytes = serializedBytes(sufficiencyWorst) + 8;
+  const sufficiencyAffordable = serializedBytes(base) + sufficiencyBytes <= maxChars;
+  // Soft floor: below the minimal envelope no valid JSON can satisfy the budget; counts stay accurate.
+  if (serializedBytes(base) > maxChars) {
+    return { ...base, ...(sufficiencyAffordable ? { sufficiency: decideSufficiency(0, deduped.length, true) } : {}), truncated: deduped.length + failures.length + skipped > 0 || (minimalDiscovery?.omittedCandidates ?? 0) > 0, omitted: deduped.length + failures.length, omittedRecords: deduped.length, omittedFailures: failures.length };
   }
-  const bounded = boundContext(deduplicate(records), options);
-  return { records: bounded.records, failures, truncated: bounded.truncated, omitted: bounded.omitted };
+  // failures[] and envelope metadata share the output budget with records: reserve room first.
+  // The budget measures the emitted indented JSON in UTF-8 bytes (see budget.mjs).
+  const failuresBytes = failures.reduce((sum, failure) => sum + serializedBytes(failure) + 2, 0);
+  const discoveryBytes = discoverySource ? Math.max(0, serializedBytes(discoverySource) - serializedBytes(minimalDiscovery)) : 0;
+  // /0.7 (not /0.8 like the record allowance): sufficiency sits in the indented
+  // envelope where compact->indented inflation runs ~1.3x on this record shape;
+  // measured push-check overflow was 14B at /0.8 on a 2000B budget.
+  const recordAllowance = Math.max(0, maxChars - serializedBytes(base) - failuresBytes - discoveryBytes - (sufficiencyAffordable ? Math.ceil(sufficiencyBytes / 0.7) : 0));
+  const bounded = boundContext(deduped, { ...options, maxChars: Math.floor(recordAllowance * 0.8) });
+  const result = { records: bounded.records, failures: [], truncated: bounded.truncated, omitted: 0, omittedRecords: 0, omittedFailures: 0, skipped, status, code, ...(sufficiencyAffordable ? { sufficiency: decideSufficiency(bounded.records.length, bounded.omitted, bounded.truncated) } : {}), ...(discoverySource ? { discovery: structuredClone(discoverySource) } : {}) };
+  for (const failure of failures) {
+    result.failures.push(failure);
+    if (serializedBytes(result) > maxChars) result.failures.pop();
+  }
+  for (;;) {
+    result.omittedRecords = deduped.length - result.records.length;
+    result.omittedFailures = failures.length - result.failures.length;
+    result.omitted = result.omittedRecords + result.omittedFailures;
+    result.truncated = bounded.truncated || result.omitted > 0 || skipped > 0 || (result.discovery?.omittedCandidates ?? 0) > 0;
+    if (serializedBytes(result) <= maxChars) break;
+    if (result.discovery?.candidates?.length) { result.discovery.candidates.pop(); result.discovery.omittedCandidates = (result.discovery.omittedCandidates ?? 0) + 1; }
+    else if (result.discovery?.backends?.length) result.discovery.backends.pop();
+    else if (result.discovery?.attempts?.length > 1) result.discovery.attempts.pop();
+    else if (result.failures.length) result.failures.pop();
+    else if (result.records.length) result.records.pop();
+    else break; // minimal-envelope soft floor
+  }
+  if (sufficiencyAffordable) result.sufficiency = decideSufficiency(result.records.length, result.omittedRecords, result.truncated);
+  return result;
+}
+
+// PDS-06 minimal query path: discover candidates, then retrieve them under the
+// same budget object (shared deadline/signal). Candidates are not evidence.
+export async function searchQuery(query, options = {}) {
+  const budget = createBudget(options);
+  const maxCandidates = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates >= 0 ? Math.min(options.maxCandidates, 20) : 10;
+  const policy = options.policy ?? { allowHostedKeyless: resolveAllowHostedKeyless(options.allowHostedKeyless === true) };
+  const found = await discover(query, { ...options, budget, maxCandidates, policy });
+  const candidates = found.candidates.slice(0, maxCandidates);
+  // Published candidates are redacted like record URLs; retrieval uses the originals.
+  const published = candidates.map((candidate) => ({ ...candidate, url: redactUrl(candidate.url) }));
+  const omittedCandidates = Math.max(0, (found.offered ?? candidates.length) - candidates.length);
+  const discovery = { provider: found.provider, status: found.status, code: found.code, attempts: found.attempts, backends: found.backends, dropped: found.dropped, duplicates: found.duplicates ?? 0, omittedCandidates, candidates: published };
+  if (!candidates.length) {
+    const status = found.status === 'cancelled' || found.status === 'budget_exhausted' ? found.status : 'failed';
+    return collect([], { ...options, budget, deadlineAt: budget.deadlineAt, signal: budget.signal, discovery, statusOverride: { status, code: found.code || 'NO_SEARCH_PROVIDER' } });
+  }
+  return collect(candidates.map((candidate) => candidate.url), { ...options, budget, deadlineAt: budget.deadlineAt, signal: budget.signal, discovery });
 }
 
 function boundedInt(value, flag) {
@@ -792,18 +1050,140 @@ function boundedNumber(value, fallback) {
 function parseArgs(argv) {
   const urls = [];
   const options = { json: false };
-  for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--url') urls.push(argv[++i]);
-    else if (arg === '--max-results') options.maxResults = boundedInt(argv[++i], '--max-results');
-    else if (arg === '--max-chars') options.maxChars = boundedInt(argv[++i], '--max-chars');
-    else if (arg === '--max-age-days') options.maxAgeDays = boundedInt(argv[++i], '--max-age-days');
+  let args = argv;
+  if (argv[0] === 'search') { options.query = argv[1]; args = argv.slice(2); }
+  else if (argv[0] === 'read') { if (argv[1] !== undefined) urls.push(argv[1]); args = argv.slice(2); }
+  else if (['status', 'providers', 'doctor', 'benchmark'].includes(argv[0])) { options.command = argv[0]; args = argv.slice(1); }
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '--url') urls.push(args[++i]);
+    else if (arg === '--query') options.query = args[++i];
+    else if (arg === '--max-candidates') options.maxCandidates = boundedInt(args[++i], '--max-candidates');
+    else if (arg === '--allow-hosted-keyless') options.allowHostedKeyless = true;
+    else if (arg === '--max-results') options.maxResults = boundedInt(args[++i], '--max-results');
+    else if (arg === '--max-chars') options.maxChars = boundedInt(args[++i], '--max-chars');
+    else if (arg === '--max-age-days') options.maxAgeDays = boundedInt(args[++i], '--max-age-days');
+    else if (arg === '--deadline-ms') options.deadlineMs = boundedInt(args[++i], '--deadline-ms');
+    else if (arg === '--max-urls') options.maxUrls = boundedInt(args[++i], '--max-urls');
+    else if (arg === '--max-attempts') options.maxAttempts = boundedInt(args[++i], '--max-attempts');
+    else if (arg === '--corpus') options.corpus = args[++i];
+    else if (arg === '--limit') options.limit = boundedInt(args[++i], '--limit');
     else if (arg === '--json') options.json = true;
     else if (arg === '--help') options.help = true;
     else throw new Error('unknown option');
   }
-  if (!options.help && !urls.length) throw new Error('usage: search.mjs --url <http(s)://...> [--url <...>] [--json]');
+  if (!options.command && !options.help && !urls.length && (options.query === undefined || (typeof options.query === 'string' && !options.query.trim()))) throw new Error('usage: search.mjs search <query> [--json] | read <url> [--json] | status|providers|doctor [--json] | benchmark [--corpus <path>] [--limit <n>] [--json] | --url <http(s)://...> [--url <...>] [--json] | --query <text> [--json]');
+  if (options.query !== undefined && urls.length) throw new Error('usage: --query and --url are mutually exclusive');
   return { urls, options };
+}
+
+function safeRedact(url) {
+  try { return redactUrl(url); } catch { return '<invalid-endpoint>'; }
+}
+
+function providerRows(options) {
+  const policy = { allowHostedKeyless: resolveAllowHostedKeyless(options.allowHostedKeyless === true) };
+  return PROVIDER_REGISTRY.map((provider) => ({
+    id: provider.id,
+    hosting: provider.hosting,
+    paid: provider.paid,
+    hostedKeylessBackends: Boolean(provider.hostedKeylessBackends),
+    endpoint: safeRedact(provider.endpointOf({})),
+    ...providerStatus(policy, {}, provider),
+  }));
+}
+
+function printOperatorResult(result, options, textLines) {
+  if (options.json) console.log(JSON.stringify(result, null, 2));
+  else for (const line of textLines) console.log(line);
+}
+
+async function runDoctor(options) {
+  const rows = [];
+  for (const row of providerRows(options)) {
+    if (!row.available) { rows.push({ ...row, probed: false }); continue; }
+    let reachable = false;
+    let functional = false;
+    try {
+      const endpoint = PROVIDER_REGISTRY.find((p) => p.id === row.id)?.endpointOf({}) ?? row.endpoint;
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+        signal: AbortSignal.timeout(5000),
+      });
+      reachable = true;
+      let text = '';
+      if (response.body?.getReader) {
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let bytes = 0;
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bytes += value.byteLength;
+          if (bytes <= 65_536) text += decoder.decode(value, { stream: true });
+          if (bytes > 65_536) { await reader.cancel().catch(() => {}); break; }
+        }
+      } else {
+        text = (await response.text()).slice(0, 65_536);
+      }
+      functional = response.status === 200 && text.includes('"tools"');
+    } catch { /* bounded probe failed: reachable/functional stay false */ }
+    rows.push({ ...row, reachable, functional, probed: true });
+  }
+  return rows;
+}
+
+function parseCorpus(text) {
+  const rows = [];
+  for (const line of text.split('\n')) {
+    const match = line.match(/^\|\s*(\d+)\s*\|([^|]+)\|([^|]+)\|/);
+    if (!match) continue;
+    const spans = [...match[3].matchAll(/`([^`]+)`/g)].map((m) => m[1]).filter((s) => !s.startsWith('-'));
+    const query = spans.sort((a, b) => b.length - a.length)[0] ?? match[3].trim();
+    rows.push({ n: Number(match[1]), kind: match[2].trim(), query });
+  }
+  return rows;
+}
+
+async function runBenchmark(options) {
+  const root = join(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+  const corpusPath = options.corpus ?? join(root, 'docs', 'benchmark-corpus.md');
+  const rows = parseCorpus(readFileSync(corpusPath, 'utf8'));
+  const selected = options.limit ? rows.slice(0, options.limit) : rows;
+  const results = [];
+  for (const row of selected) {
+    const unavailable = /unavailable/i.test(row.kind);
+    const cancellation = /cancellation/i.test(row.kind);
+    const startedAt = performance.now();
+    let bundle = null;
+    let thrown = null;
+    try {
+      bundle = await searchQuery(row.query, {
+        ...options,
+        // Pinning via policy: the env opt-in must not re-enable hosted keyless for the unavailable row.
+        ...(unavailable ? { policy: { allowHostedKeyless: false } } : {}),
+        deadlineMs: cancellation ? 50 : options.deadlineMs,
+      });
+    } catch (error) { thrown = error; }
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    const status = bundle?.status ?? 'failed';
+    const code = bundle?.code ?? thrown?.code ?? null;
+    const records = bundle?.records?.length ?? 0;
+    let success;
+    if (unavailable) success = status === 'failed' && code === 'NO_SEARCH_PROVIDER';
+    else if (cancellation) success = elapsedMs < 5000 && (code === 'BUDGET_EXHAUSTED' || status === 'cancelled' || status === 'budget_exhausted');
+    else success = (status === 'complete' || status === 'partial') && records >= 1;
+    results.push({
+      n: row.n, kind: row.kind, query: row.query, success,
+      status, code, records, elapsedMs,
+      outputBytes: bundle ? serializedBytes(bundle) : 0,
+      duplicates: bundle?.discovery?.duplicates ?? null,
+      attempts: bundle?.details?.budget?.attemptsUsed ?? null,
+    });
+  }
+  return { corpus: corpusPath, total: results.length, passed: results.filter((r) => r.success).length, results };
 }
 
 // Resolve symlinks: an installed npm bin is a symlink, and argv[1] keeps that path
@@ -820,11 +1200,38 @@ if (entry && (import.meta.url.toLowerCase() === entry.toLowerCase() || import.me
   try {
     const { urls, options } = parseArgs(process.argv.slice(2));
     if (options.help) { console.log('Usage: node skills/pi-data-search/bin/search.mjs --url <http(s)://...> [--url <...>] [--json]'); process.exit(0); }
-    const result = await collect(urls, options);
+    if (options.command === 'status') {
+      const providers = providerRows(options).map(({ provider, state, configured, allowed, reachable, functional }) => ({ provider, state, configured, allowed, reachable, functional }));
+      const status = providers.some((p) => p.state === 'configured') ? 'configured' : 'discovery_unconfigured';
+      printOperatorResult({ status, providers }, options, [`[status] ${status}`, ...providers.map((p) => `[provider] ${p.provider} state=${p.state} configured=${p.configured} allowed=${p.allowed} reachable=${p.reachable} functional=${p.functional}`)]);
+      process.exit(0);
+    }
+    if (options.command === 'providers') {
+      const providers = providerRows(options);
+      printOperatorResult({ providers }, options, providers.map((p) => `[provider] ${p.id} hosting=${p.hosting} paid=${p.paid} state=${p.state} endpoint=${p.endpoint} reason=${p.reason ?? ''}`));
+      process.exit(0);
+    }
+    if (options.command === 'doctor') {
+      const providers = await runDoctor(options);
+      const healthy = providers.some((p) => p.functional);
+      printOperatorResult({ providers }, options, providers.map((p) => `[doctor] ${p.id} state=${p.state} probed=${p.probed} reachable=${p.reachable} functional=${p.functional}`));
+      process.exitCode = providers.length && providers.every((p) => p.state !== 'configured' || p.functional) ? 0 : 1;
+      process.exit(process.exitCode);
+    }
+    if (options.command === 'benchmark') {
+      const report = await runBenchmark(options);
+      printOperatorResult(report, options, [`[benchmark] ${report.passed}/${report.total} expectations met`, ...report.results.map((r) => `[benchmark] #${r.n} ${r.success ? 'PASS' : 'FAIL'} status=${r.status} code=${r.code ?? 'none'} records=${r.records} elapsedMs=${r.elapsedMs} outputBytes=${r.outputBytes}`)]);
+      process.exit(report.total > 0 && report.passed === report.total ? 0 : 1);
+    }
+    const result = options.query !== undefined ? await searchQuery(options.query, options) : await collect(urls, options);
     if (options.json) console.log(JSON.stringify(result, null, 2));
-    else for (const record of result.records) console.log(`[${record.provider}] ${record.title}\n${record.citation.url}\n${record.text}\n`);
-    if (!result.records.length && result.failures.length) {
-      const error = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page', UNSUPPORTED_FORMAT: 'unsupported_format' }[result.failures[0].code] || 'provider_unavailable';
+    else {
+      for (const record of result.records) console.log(`[${record.provider}] ${record.title}\n${record.citation.url}\n${record.text}\n`);
+      if (result.discovery) console.log(`[discovery] ${result.discovery.provider} ${result.discovery.status} candidates=${result.discovery.candidates.length} dropped=${result.discovery.dropped}`);
+      console.log(`[status] ${result.status} omitted=${result.omitted} omittedRecords=${result.omittedRecords} omittedFailures=${result.omittedFailures} skipped=${result.skipped} truncated=${result.truncated} code=${result.code}`);
+    }
+    if (result.status !== 'complete' && result.status !== 'partial') {
+      const error = { GATED_DESTINATION: 'gated_destination', UNSAFE_DESTINATION: 'unsafe_destination', CHALLENGE_PAGE: 'challenge_page', UNSUPPORTED_FORMAT: 'unsupported_format' }[result.code] || 'provider_unavailable';
       if (!options.json) console.error(JSON.stringify({ error, failures: result.failures }, null, 2));
       else console.error(JSON.stringify({ error, failures: result.failures }));
       process.exitCode = 1;

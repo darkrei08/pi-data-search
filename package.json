@@ -1,11 +1,25 @@
 {
   "name": "pi-data-search",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/darkrei08/pi-data-search.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "version": "1.0.0",
-  "description": "Standalone reusable Data Search Pi skill and credential-safe evidence helper",
+  "description": "Pi Data Search skill and credential-safe evidence helper",
   "type": "module",
   "license": "Apache-2.0",
   "author": "darkrei08",
-  "files": ["README.md", "docs", "skills", "tests", "package.json"],
+  "files": ["README.md", "docs", "skills", "extensions", "tests", "package.json"],
+  "pi": {
+    "extensions": ["./extensions/research.ts"]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.10.0",
+    "typebox": "^1.3.0"
+  },
   "bin": {
     "pi-data-search": "./skills/pi-data-search/bin/search.mjs"
   },
