@@ -1,21 +1,42 @@
 // Native Pi tools over the shared research engine (skills/pi-data-search/bin).
-// Operator policy comes from the environment (trusted operator configuration),
-// never from tool arguments: a model can request a query, a URL, and shorter
-// bounds, but cannot enable paid providers, hosted keyless backends,
-// authenticated sessions, or private-network destinations.
+// Operator policy comes from trusted operator configuration -- environment
+// variables or the operator settings file (extensionSettings["pi-data-search"])
+// -- never from tool arguments or call-supplied extensionSettings: a model can
+// request a query, a URL, and shorter bounds, but cannot enable paid
+// providers, hosted keyless backends, authenticated sessions, or
+// private-network destinations. The settings file is read directly (not via
+// effective session settings) so call-supplied overrides cannot widen policy,
+// and so policy reaches child sessions on transports that spawn fresh
+// processes without the parent environment (e.g. Herdr panes).
+import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { Type } from "typebox";
 import { collect, searchQuery } from "../skills/pi-data-search/bin/search.mjs";
 import { PROVIDER_REGISTRY, providerStatus } from "../skills/pi-data-search/bin/discovery.mjs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+function operatorSettings(): Record<string, unknown> {
+  try {
+    const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
+    const parsed = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")) as { extensionSettings?: Record<string, unknown> };
+    const namespace = parsed.extensionSettings?.["pi-data-search"];
+    return namespace && typeof namespace === "object" ? (namespace as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
 function operatorAllowHostedKeyless(): boolean {
-  return process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === "1";
+  return process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === "1" || operatorSettings().allowHostedKeyless === true;
 }
 
 function operatorCeiling(name: string, fallback: number, hardMax: number): number {
-  const parsed = Number(process.env[name]);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) return fallback;
-  return Math.min(parsed, hardMax);
+  const fromEnv = Number(process.env[name]);
+  if (Number.isSafeInteger(fromEnv) && fromEnv > 0) return Math.min(fromEnv, hardMax);
+  const fromSettings = Number(operatorSettings()[name]);
+  if (Number.isSafeInteger(fromSettings) && fromSettings > 0) return Math.min(fromSettings, hardMax);
+  return fallback;
 }
 
 function boundedDeadlineMs(requested: unknown): number {

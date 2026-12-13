@@ -68,6 +68,28 @@ test("agent arguments cannot enable hosted keyless (policy isolation)", async ()
   assert.notEqual(bundle.status, "ok");
 });
 
+test("operator settings file can enable hosted keyless (env-independent channel)", async () => {
+  const tools = await loadTools();
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "pds-agentdir-"));
+  writeFileSync(join(dir, "settings.json"), JSON.stringify({ extensionSettings: { "pi-data-search": { allowHostedKeyless: true } } }));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  delete process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+  try {
+    const result = await tools.get("research_status").execute("ts", {}, undefined);
+    const bundle = parse(result);
+    assert.equal(bundle.policy.allowHostedKeyless, true);
+    assert.equal(bundle.discovery[0].allowed, true);
+    assert.equal(bundle.status, "configured");
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+  }
+});
+
 test("oversized query and URL are rejected as BAD_INPUT before the engine", async () => {
   const tools = await loadTools();
   const search = await tools.get("research_search").execute("t3", { query: "x".repeat(1001) }, undefined);
