@@ -342,8 +342,22 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
       if (textBudget <= 0) nextText = '';
       else {
         const estimate = Math.floor((text.length * textBudget) / Math.max(1, textSerialized));
-        nextText = `${text.slice(0, Math.max(0, estimate - 1))}…`;
-        while (nextText.length > 1 && serializedLength(nextText) > textBudget) nextText = `${nextText.slice(0, -2)}…`;
+        // Numbers preservation (PDS09-D/q7): conflicting counts usually sit deep
+        // in the text (e.g. GitHub star counts past the nav boilerplate). When
+        // clipping, append up to 6 distinct formatted numbers from the dropped
+        // tail so a clipped record never silently loses its counts.
+        let appendix = '';
+        if (textBudget > 120) {
+          const seen = new Set();
+          for (const m of text.slice(Math.max(0, estimate - 1)).matchAll(/\b\d{1,3}(?:,\d{3})+(?:\.\d+)?\b|\b\d+\.\d+\b|\b\d{4,}\b/g)) {
+            if (!seen.has(m[0])) seen.add(m[0]);
+            if (seen.size >= 6) break;
+          }
+          if (seen.size) appendix = ` …[numbers: ${[...seen].join(', ')}]`;
+        }
+        const sliceBudget = Math.max(0, textBudget - serializedLength(appendix));
+        nextText = `${text.slice(0, Math.max(0, estimate - 1 - appendix.length))}${appendix || '…'}`;
+        while (nextText.length > 1 && serializedLength(nextText) > textBudget) nextText = `${nextText.slice(0, Math.max(0, nextText.length - 2 - appendix.length))}${appendix || '…'}`;
       }
     }
     const bounded = { ...record, text: nextText };
@@ -946,18 +960,42 @@ export async function collect(urls, options = {}) {
     attempts: Array.isArray(discoverySource.attempts) ? discoverySource.attempts.slice(0, 1) : [],
     omittedCandidates: (discoverySource.omittedCandidates ?? 0) + (discoverySource.candidates?.length ?? 0),
   } : null;
+  // Sufficiency (PDS09-D): derived verdict from operational signals only.
+  // 'sufficient' requires a complete run with records and nothing omitted;
+  // any dropped/truncated evidence downgrades to 'partial' with reasons.
+  const sufficiencyReasons = [];
+  if (!deduped.length) sufficiencyReasons.push('none');
+  if (failures.length) sufficiencyReasons.push('failures');
+  if (skipped) sufficiencyReasons.push('skipped');
+  const decideSufficiency = (emitted, omittedRecords, truncatedFlag) => {
+    if (!sufficiencyAffordable) return null;
+    if (!emitted) return { verdict: 'insufficient', reasons: [...new Set([...sufficiencyReasons, ...(omittedRecords ? ['omitted'] : []), 'no-records'])] };
+    const reasons = [...sufficiencyReasons];
+    if (omittedRecords) reasons.push('omitted');
+    if (truncatedFlag) reasons.push('truncated');
+    return reasons.length ? { verdict: 'partial', reasons } : { verdict: 'sufficient', reasons: [] };
+  };
   const base = { records: [], failures: [], truncated: false, omitted: 0, omittedRecords: 0, omittedFailures: 0, skipped, status, code, ...(minimalDiscovery ? { discovery: minimalDiscovery } : {}) };
+  // Sufficiency occupies real budget: reserve its worst-case form in the
+  // allowance (post-loop assignment only shrinks). Omitted entirely when the
+  // minimal envelope leaves no room — tiny budgets stay byte-identical to pre-D.
+  const sufficiencyWorst = { verdict: 'insufficient', reasons: [...new Set([...sufficiencyReasons, 'omitted', 'truncated', 'no-records'])] };
+  const sufficiencyBytes = serializedBytes(sufficiencyWorst) + 8;
+  const sufficiencyAffordable = serializedBytes(base) + sufficiencyBytes <= maxChars;
   // Soft floor: below the minimal envelope no valid JSON can satisfy the budget; counts stay accurate.
   if (serializedBytes(base) > maxChars) {
-    return { ...base, truncated: deduped.length + failures.length + skipped > 0 || (minimalDiscovery?.omittedCandidates ?? 0) > 0, omitted: deduped.length + failures.length, omittedRecords: deduped.length, omittedFailures: failures.length };
+    return { ...base, ...(sufficiencyAffordable ? { sufficiency: decideSufficiency(0, deduped.length, true) } : {}), truncated: deduped.length + failures.length + skipped > 0 || (minimalDiscovery?.omittedCandidates ?? 0) > 0, omitted: deduped.length + failures.length, omittedRecords: deduped.length, omittedFailures: failures.length };
   }
   // failures[] and envelope metadata share the output budget with records: reserve room first.
   // The budget measures the emitted indented JSON in UTF-8 bytes (see budget.mjs).
   const failuresBytes = failures.reduce((sum, failure) => sum + serializedBytes(failure) + 2, 0);
   const discoveryBytes = discoverySource ? Math.max(0, serializedBytes(discoverySource) - serializedBytes(minimalDiscovery)) : 0;
-  const recordAllowance = Math.max(0, maxChars - serializedBytes(base) - failuresBytes - discoveryBytes);
+  // /0.7 (not /0.8 like the record allowance): sufficiency sits in the indented
+  // envelope where compact->indented inflation runs ~1.3x on this record shape;
+  // measured push-check overflow was 14B at /0.8 on a 2000B budget.
+  const recordAllowance = Math.max(0, maxChars - serializedBytes(base) - failuresBytes - discoveryBytes - (sufficiencyAffordable ? Math.ceil(sufficiencyBytes / 0.7) : 0));
   const bounded = boundContext(deduped, { ...options, maxChars: Math.floor(recordAllowance * 0.8) });
-  const result = { records: bounded.records, failures: [], truncated: bounded.truncated, omitted: 0, omittedRecords: 0, omittedFailures: 0, skipped, status, code, ...(discoverySource ? { discovery: structuredClone(discoverySource) } : {}) };
+  const result = { records: bounded.records, failures: [], truncated: bounded.truncated, omitted: 0, omittedRecords: 0, omittedFailures: 0, skipped, status, code, ...(sufficiencyAffordable ? { sufficiency: decideSufficiency(bounded.records.length, bounded.omitted, bounded.truncated) } : {}), ...(discoverySource ? { discovery: structuredClone(discoverySource) } : {}) };
   for (const failure of failures) {
     result.failures.push(failure);
     if (serializedBytes(result) > maxChars) result.failures.pop();
@@ -975,6 +1013,7 @@ export async function collect(urls, options = {}) {
     else if (result.records.length) result.records.pop();
     else break; // minimal-envelope soft floor
   }
+  if (sufficiencyAffordable) result.sufficiency = decideSufficiency(result.records.length, result.omittedRecords, result.truncated);
   return result;
 }
 
