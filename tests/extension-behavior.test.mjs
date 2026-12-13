@@ -15,12 +15,22 @@ const cleanEnv = () => {
   }
 };
 
+// Isolate the operator settings channel from the developer's real
+// settings.json; policy tests override PI_CODING_AGENT_DIR per case.
+async function isolateAgentDir() {
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pds-behavior-agentdir-"));
+}
+
 let cachedTools;
 async function loadTools() {
   // Register once and share captured handlers across tests (speed only;
   // repeat factory calls are covered by the multi-session test below).
   if (cachedTools) return cachedTools;
   cleanEnv();
+  await isolateAgentDir();
   const mod = await import("../extensions/research.ts");
   const tools = new Map();
   mod.default({ registerTool: (tool) => tools.set(tool.name, tool) });
@@ -87,6 +97,32 @@ test("operator settings file can enable hosted keyless (env-independent channel)
   } finally {
     if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = previous;
+  }
+});
+
+test("explicit denial in one policy layer vetoes enable in the other", async () => {
+  const tools = await loadTools();
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "pds-agentdir-deny-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const previousKeyless = process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ extensionSettings: { "pi-data-search": { allowHostedKeyless: true } } }));
+    process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = "0";
+    let bundle = parse(await tools.get("research_status").execute("td1", {}, undefined));
+    assert.equal(bundle.policy.allowHostedKeyless, false);
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ extensionSettings: { "pi-data-search": { allowHostedKeyless: false } } }));
+    process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = "1";
+    bundle = parse(await tools.get("research_status").execute("td2", {}, undefined));
+    assert.equal(bundle.policy.allowHostedKeyless, false);
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    if (previousKeyless === undefined) delete process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+    else process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = previousKeyless;
   }
 });
 

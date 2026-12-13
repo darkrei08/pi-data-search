@@ -18,8 +18,11 @@ test('extension registers exactly the three research tools over the shared engin
 test('extension cannot be turned into a policy bypass by tool arguments', () => {
   assert.doesNotMatch(extensionSource, /allowPrivateNetwork/);
   assert.doesNotMatch(extensionSource, /child_process|spawnSync|execFile|exec\(/);
-  // Hosted-keyless authorization is operator env configuration, never a tool parameter.
-  assert.match(extensionSource, /process\.env\.RESEARCH_ALLOW_HOSTED_KEYLESS/);
+  // Hosted-keyless authorization is operator configuration resolved in the
+  // shared budget module (env + settings file, deny-wins), never a tool parameter.
+  const budgetSource = readFileSync(new URL('../skills/pi-data-search/bin/budget.mjs', import.meta.url), 'utf8');
+  assert.match(budgetSource, /process\.env\.RESEARCH_ALLOW_HOSTED_KEYLESS/);
+  assert.match(extensionSource, /resolveAllowHostedKeyless\(\)/);
   assert.doesNotMatch(extensionSource, /allowHostedKeyless:\s*params\./);
   assert.doesNotMatch(extensionSource, /params\.\w*[Pp]olicy/);
   assert.doesNotMatch(extensionSource, /allowPaidProviders:\s*true/);

@@ -8,7 +8,7 @@ import * as http from 'node:http';
 import * as https from 'node:https';
 import { isIP } from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createBudget, serializedBytes } from './budget.mjs';
+import { createBudget, resolveAllowHostedKeyless, serializedBytes } from './budget.mjs';
 import { discover, PROVIDER_REGISTRY, providerStatus } from './discovery.mjs';
 import { redactUrl, redactText } from './security.mjs';
 
@@ -944,7 +944,7 @@ export async function collect(urls, options = {}) {
 export async function searchQuery(query, options = {}) {
   const budget = createBudget(options);
   const maxCandidates = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates >= 0 ? Math.min(options.maxCandidates, 20) : 10;
-  const policy = options.policy ?? (options.allowHostedKeyless === true || process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === '1' ? { allowHostedKeyless: true } : {});
+  const policy = options.policy ?? { allowHostedKeyless: resolveAllowHostedKeyless(options.allowHostedKeyless === true) };
   const found = await discover(query, { ...options, budget, maxCandidates, policy });
   const candidates = found.candidates.slice(0, maxCandidates);
   // Published candidates are redacted like record URLs; retrieval uses the originals.
@@ -1004,7 +1004,7 @@ function safeRedact(url) {
 }
 
 function providerRows(options) {
-  const policy = { allowHostedKeyless: options.allowHostedKeyless === true || process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === '1' };
+  const policy = { allowHostedKeyless: resolveAllowHostedKeyless(options.allowHostedKeyless === true) };
   return PROVIDER_REGISTRY.map((provider) => ({
     id: provider.id,
     hosting: provider.hosting,

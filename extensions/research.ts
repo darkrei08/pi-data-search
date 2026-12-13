@@ -8,27 +8,21 @@
 // effective session settings) so call-supplied overrides cannot widen policy,
 // and so policy reaches child sessions on transports that spawn fresh
 // processes without the parent environment (e.g. Herdr panes).
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { Type } from "typebox";
+import { readOperatorSettings, resolveAllowHostedKeyless } from "../skills/pi-data-search/bin/budget.mjs";
 import { collect, searchQuery } from "../skills/pi-data-search/bin/search.mjs";
 import { PROVIDER_REGISTRY, providerStatus } from "../skills/pi-data-search/bin/discovery.mjs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 function operatorSettings(): Record<string, unknown> {
-  try {
-    const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-    const parsed = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")) as { extensionSettings?: Record<string, unknown> };
-    const namespace = parsed.extensionSettings?.["pi-data-search"];
-    return namespace && typeof namespace === "object" ? (namespace as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
+  return readOperatorSettings() as Record<string, unknown>;
 }
 
+// Shared resolver (bin/budget.mjs): deny-wins across env and settings file,
+// so an explicit operator denial in one layer cannot be overridden by the
+// other. See resolveAllowHostedKeyless for the full precedence matrix.
 function operatorAllowHostedKeyless(): boolean {
-  return process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === "1" || operatorSettings().allowHostedKeyless === true;
+  return resolveAllowHostedKeyless();
 }
 
 function operatorCeiling(name: string, fallback: number, hardMax: number): number {

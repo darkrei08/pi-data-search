@@ -4,7 +4,10 @@ import { createServer } from 'node:http';
 import { once } from 'node:events';
 import { execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { resolveAllowHostedKeyless } from '../skills/pi-data-search/bin/budget.mjs';
 import { fileURLToPath } from 'node:url';
 import {
   canonicalizeUrl,
@@ -16,6 +19,13 @@ import {
   collect,
   fetchResearch,
 } from '../skills/pi-data-search/bin/search.mjs';
+
+// Isolate operator policy: point the agent dir at an empty temp dir so the
+// developer's real settings.json (which may opt in to hosted keyless) never
+// leaks into policy assertions. Tests that exercise the settings channel
+// override PI_CODING_AGENT_DIR themselves.
+process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), 'pds-test-agentdir-'));
+delete process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
 
 const execFileAsync = promisify(execFile);
 const cli = fileURLToPath(new URL('../skills/pi-data-search/bin/search.mjs', import.meta.url));
@@ -67,6 +77,45 @@ test('canonicalizes sources and reports freshness without guessing publication d
   assert.deepEqual(freshness({ publishedAt: '2026-10-27T00:00:00Z', now: '2026-10-27T01:00:00Z', maxAgeDays: 1 }), { status: 'fresh', ageDays: 0 });
   assert.deepEqual(freshness({ publishedAt: '2026-09-01T00:00:00Z', now: '2026-10-27T01:00:00Z', maxAgeDays: 30 }), { status: 'stale', ageDays: 56 });
   assert.deepEqual(freshness({ retrievedAt: null, now: '2026-10-27T01:00:00Z', maxAgeDays: 1 }), { status: 'unknown', ageDays: null });
+});
+
+test('operator policy resolver is deny-wins across env and settings file', () => {
+  const previousEnv = process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+  const previousDir = process.env.PI_CODING_AGENT_DIR;
+  const dir = mkdtempSync(join(tmpdir(), 'pds-policy-'));
+  const setSettings = (value) => writeFileSync(join(dir, 'settings.json'), JSON.stringify({ extensionSettings: { 'pi-data-search': { allowHostedKeyless: value } } }));
+  try {
+    process.env.PI_CODING_AGENT_DIR = dir;
+    const cases = [
+      // [env, settings, expected]
+      [undefined, undefined, false],
+      ['1', undefined, true],
+      [undefined, true, true],
+      ['1', true, true],
+      ['1', false, false],
+      ['0', true, false],
+      ['false', true, false],
+      [undefined, false, false],
+      ['yes', undefined, false],
+      [undefined, 'true', false],
+    ];
+    for (const [env, settings, expected] of cases) {
+      if (env === undefined) delete process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+      else process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = env;
+      if (settings === undefined) writeFileSync(join(dir, 'settings.json'), '{}');
+      else setSettings(settings);
+      assert.equal(resolveAllowHostedKeyless(), expected, `env=${env} settings=${settings}`);
+    }
+    // Explicit CLI enable cannot override an explicit denial either.
+    process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = '0';
+    setSettings(true);
+    assert.equal(resolveAllowHostedKeyless(true), false);
+  } finally {
+    if (previousEnv === undefined) delete process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+    else process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = previousEnv;
+    if (previousDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previousDir;
+  }
 });
 
 test('deduplicates canonical URLs and repeated content, then bounds context', () => {
