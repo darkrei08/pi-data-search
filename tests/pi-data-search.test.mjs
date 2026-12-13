@@ -89,6 +89,16 @@ test('deduplicates canonical URLs and repeated content, then bounds context', ()
   assert.deepEqual(colliding.map((record) => record.text).sort(), ['first', 'second']);
 });
 
+test('boundContext shares budget fairly instead of starving later records', () => {
+  const records = [0, 1, 2].map((i) => ({
+    url: `https://example.test/r${i}`, title: `R${i}`, text: 'x'.repeat(5000), provider: 'http',
+    citation: { url: `https://example.test/r${i}`, title: `R${i}`, retrievedAt: '2026-12-13T00:00:00Z' },
+  }));
+  const bounded = boundContext(records, { maxResults: 3, maxChars: 3000 });
+  assert.equal(bounded.records.length, 3);
+  for (const record of bounded.records) assert.equal(record.text.length < 5000, true);
+});
+
 test('collect returns citations and freshness for a successful HTTP fetch', async () => {
   const fixture = await listen((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -845,7 +855,9 @@ test('bounding reports clipping and omission consistently', () => {
   assert.equal(overUrl.omitted, 2);
   const clipped = boundContext(two, { maxResults: 5, maxChars: 46 });
   assert.equal(clipped.truncated, true);
-  assert.equal(clipped.records[0].text, 'abc…');
+  // Fair share: first record gets half the remaining text budget so the
+  // second record is not starved (was greedy 'abc…' before PDS09-B).
+  assert.equal(clipped.records[0].text, 'a…');
   const titled = [{ url: 'https://example.test/1', text: 'abcde', title: 'a very long title here', citation: { url: 'https://example.test/1', title: 'a very long title here' } }];
   const titleBounded = boundContext(titled, { maxResults: 5, maxChars: 10 });
   assert.equal(titleBounded.records.length, 0);
