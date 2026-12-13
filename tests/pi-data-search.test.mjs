@@ -15,6 +15,7 @@ import {
   freshness,
   deduplicate,
   boundContext,
+  rankRecords,
   assertPublicDestination,
   collect,
   fetchResearch,
@@ -913,6 +914,22 @@ test('bounding reports clipping and omission consistently', () => {
   assert.equal(titleBounded.omitted, 1);
   const titleFit = boundContext(titled, { maxResults: 5, maxChars: 140 });
   assert.equal(JSON.stringify(titleFit.records[0]).length <= 140, true);
+});
+
+test('rankRecords promotes exact repo and versioned docs, keeps order otherwise', () => {
+  const rec = (url, title = '', text = 'body') => ({ url, title, text, citation: { url, title } });
+  const landing = rec('https://github.com/sinclair/typebox', 'GitHub repo');
+  const pinned = rec('https://unpkg.com/@sinclair/typebox@0.28.15/build/cjs/typebox.d.ts', 'typebox.d.ts', 'exports for 0.28.15');
+  const other = rec('https://example.test/other', 'Other');
+  // Versioned-docs intent: pinned artifact (version in URL/text) beats landing page.
+  assert.deepEqual(rankRecords([landing, pinned, other], 'TypeBox 0.28.15 Value API').map((r) => r.url), [pinned.url, landing.url, other.url]);
+  // Exact-repo intent: owner/repo slug first.
+  const exact = rec('https://github.com/darkrei08/pi-data-search', 'pi-data-search');
+  const wrong = rec('https://github.com/someone-else/wizard-ai', 'Wizard AI');
+  assert.deepEqual(rankRecords([wrong, exact], 'darkrei08/pi-data-search extension').map((r) => r.url), [exact.url, wrong.url]);
+  // No intent signals: discovery order preserved verbatim.
+  assert.deepEqual(rankRecords([landing, other], 'some general question').map((r) => r.url), [landing.url, other.url]);
+  assert.deepEqual(rankRecords([other], '').map((r) => r.url), [other.url]);
 });
 
 test('source freshness uses provider dates and retrieval stays separate', async () => {

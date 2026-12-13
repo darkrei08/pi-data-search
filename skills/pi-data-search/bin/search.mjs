@@ -266,6 +266,30 @@ export function deduplicate(records) {
   return [...new Set(byKey.values())];
 }
 
+// Intent ranking (PDS09-C): stable, score-only reordering of retrieved records.
+// Signals come from the query plus each record's own URL/title/text; no new
+// network or provider knowledge. Equal scores keep discovery order.
+export function rankRecords(records, query) {
+  if (typeof query !== 'string' || !query.trim()) return records;
+  const lower = query.toLowerCase();
+  const slug = lower.match(/(?:github\.com\/|^|\s)([\w.-]+)\/([\w.-]+)/)?.slice(1);
+  const version = lower.match(/\d+\.\d+(?:\.\d+)?/)?.[0];
+  const wantsDocs = Boolean(version) || /\b(docs?|documentation|api reference)\b/.test(lower);
+  const scored = records.map((record, index) => {
+    let score = 0;
+    let host = '';
+    let path = '';
+    try { const u = new URL(record.citation?.url || record.url || ''); host = u.hostname; path = u.pathname.toLowerCase(); } catch { /* unparseable: URL signals stay 0 */ }
+    const haystack = `${record.citation?.url || record.url || ''} ${record.title || ''} ${(record.text || '').slice(0, 4000)}`.toLowerCase();
+    if (slug && host === 'github.com' && path.startsWith(`/${slug[0]}/${slug[1]}`)) score += 100;
+    if (version && haystack.includes(version)) score += 80;
+    if (wantsDocs && (host.startsWith('docs.') || path.includes('/docs/'))) score += 30;
+    return { record, index, score };
+  });
+  if (!scored.some(({ score }) => score > 0)) return records;
+  return scored.sort((a, b) => b.score - a.score || a.index - b.index).map(({ record }) => record);
+}
+
 function serializedLength(value) {
   return JSON.stringify(String(value)).length - 2;
 }
@@ -884,7 +908,7 @@ export async function collect(urls, options = {}) {
     }
   }
   const skipped = urls.length - processed;
-  const deduped = deduplicate(records);
+  const deduped = rankRecords(deduplicate(records), options.query);
   // Operational status is decided before presentation truncation can drop every diagnostic.
   let status;
   if (stopReason === 'cancelled' || budget.cancelled()) status = 'cancelled';
