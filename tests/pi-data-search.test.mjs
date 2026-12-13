@@ -332,7 +332,10 @@ test('connects only to the address the DNS validation approved', async () => {
       fetchResearch(`http://pinned.invalid:${port}/page`, { allowPrivateNetwork: true, crawl4aiUrl: '', lookupImpl: lookupReturning([{ address: '127.0.0.2', family: 4 }]) }),
       (error) => {
         assert.equal(error.code, 'PROVIDER_UNAVAILABLE');
-        assert.equal(error.attempts[0].code, 'ECONNREFUSED');
+        // Linux loopback refuses 127.0.0.2 fast; macOS runners filter/drop the
+        // SYN so the pinned attempt times out. Either proves the client tried
+        // only the validated address; requests===0 below is the security assert.
+        assert.ok(['ECONNREFUSED', 'TIMEOUT'].includes(error.attempts[0].code), `unexpected attempt code ${error.attempts[0].code}`);
         return true;
       },
     );
