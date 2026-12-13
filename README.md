@@ -62,6 +62,22 @@ For a known public URL, the helper attempts direct HTTP first. Configure the opt
 
 Firecrawl MCP, BrowserOS, and Lightpanda (retired, reference only) are Pi integrations documented in [`providers.md`](skills/pi-data-search/references/providers.md), not additional standalone services. BrowserOS authenticated use always requires explicit human authorization.
 
+## Consumer surface (stable contract, PDS-17)
+
+Two surfaces, one engine; output shapes are frozen by the test suite (`tests/operator-commands.test.mjs`, `tests/extension-contract.test.mjs`):
+
+1. **Native Pi extension** (`"pi": { "extensions": ["./extensions/research.ts"] }` in `package.json`): registers `research_search`, `research_read`, `research_status` in Pi sessions. This is the workflow-consumer surface: a delegated `researcher` child receives them when the call site lists the shim extension selector (after any `!*` reset) **and** names the three tools explicitly — child tool selection is opt-in by name.
+2. **CLI bin** (`pi-data-search`, declared in `package.json` `bin`): `search <query> --json`, `read <url> --json`, `status|providers|doctor --json`. Install puts the bin on PATH:
+
+```bash
+npm install -g github:darkrei08/pi-data-search   # or npm i -g pi-data-search once published
+pi-data-search status --json
+```
+
+Failure modes are typed, never empty-success: `status` (`complete|partial|failed|cancelled|budget_exhausted`) plus `code` (`NO_SEARCH_PROVIDER`, `PROVIDER_UNAVAILABLE`, `BAD_INPUT`, `CANCELLED`, `BUDGET_EXHAUSTED`, …). Invalid requests fail before any network call; URLs are http/https only; bounds: query ≤1000 chars, URL ≤4096 chars, defaults `--max-results 10 --max-chars 12000`, deadline 120 s (operator ceilings in `bin/budget.mjs` cap tool arguments).
+
+Consumers must not guess paths: resolve the bin via PATH/npm, or load the package as a Pi extension. Repo-local fallback for development: `node skills/pi-data-search/bin/search.mjs …` from a clone.
+
 ## Skill behavior
 
 Use the skill for source discovery, technical documentation, GitHub research, and evidence-based comparisons. Preserve citations, freshness classification, canonical URL and content deduplication, bounded context, provider fallback, credential-safe errors, and explicit unavailable-provider failures.

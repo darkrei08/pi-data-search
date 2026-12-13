@@ -1,5 +1,12 @@
 {
   "name": "pi-data-search",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/darkrei08/pi-data-search.git"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "version": "1.0.0",
   "description": "Pi Data Search skill and credential-safe evidence helper",
   "type": "module",
