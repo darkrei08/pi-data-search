@@ -932,6 +932,28 @@ test('rankRecords promotes exact repo and versioned docs, keeps order otherwise'
   assert.deepEqual(rankRecords([other], '').map((r) => r.url), [other.url]);
 });
 
+test('collect parallel pool preserves input order and attempts accounting (#10)', async () => {
+  let hits = 0;
+  const fixture = await listen((req, res) => {
+    hits += 1;
+    const n = new URL(req.url, 'http://x').pathname.slice(1);
+    setTimeout(() => { res.writeHead(200, { 'content-type': 'text/html' }); res.end(`<html><title>page ${n}</title><body>body ${n}</body></html>`); }, 120);
+  });
+  try {
+    const urls = [0, 1, 2, 3, 4].map((n) => `${fixture.url}/${n}`);
+    const started = performance.now();
+    const parallel = await collect(urls, { allowPrivateNetwork: true, crawl4aiUrl: '', concurrency: 5 });
+    const elapsed = performance.now() - started;
+    assert.equal(hits, 5);
+    assert.equal(parallel.status, 'complete');
+    assert.deepEqual(parallel.records.map((r) => r.title), ['page 0', 'page 1', 'page 2', 'page 3', 'page 4']);
+    assert.ok(elapsed < 400, `parallel wall ${elapsed}ms must beat sequential ~600ms`);
+    assert.equal(parallel.records.reduce((sum, r) => sum + r.attempts.length + 1, 0), 5);
+  } finally {
+    await close(fixture.server);
+  }
+});
+
 test('source freshness uses provider dates and retrieval stays separate', async () => {
   const fixture = await listen((req, res) => {
     res.writeHead(200, { 'content-type': 'text/html', 'last-modified': 'Wed, 01 Jan 2025 00:00:00 GMT' });
