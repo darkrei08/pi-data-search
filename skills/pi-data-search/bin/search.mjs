@@ -8,7 +8,7 @@ import * as http from 'node:http';
 import * as https from 'node:https';
 import { isIP } from 'node:net';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createBudget, serializedBytes } from './budget.mjs';
+import { createBudget, resolveAllowHostedKeyless, serializedBytes } from './budget.mjs';
 import { discover, PROVIDER_REGISTRY, providerStatus } from './discovery.mjs';
 import { redactUrl, redactText } from './security.mjs';
 
@@ -274,7 +274,9 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
   const result = [];
   let remaining = Math.max(0, Number(maxChars) || 0);
   let truncated = false;
-  for (const record of records.slice(0, Math.max(0, Number(maxResults) || 0))) {
+  const sliced = records.slice(0, Math.max(0, Number(maxResults) || 0));
+  for (let index = 0; index < sliced.length; index += 1) {
+    const record = sliced[index];
     if (remaining <= 0) break; // omitted already reports the dropped records
     // Fixed identity fields count against the same output budget as titles and text.
     // Serialized skeleton cost: every field except title/text bodies counts, not only URLs.
@@ -305,14 +307,19 @@ export function boundContext(records, { maxResults = 20, maxChars = 12_000 } = {
     remaining -= serializedLength(title) * titleCopies;
     const text = normalizeText(record.text);
     const textSerialized = serializedLength(text);
-    const clipped = textSerialized > remaining;
+    // Fair share: when more records follow, clip this text to an equal
+    // share of the remaining budget instead of letting the first record
+    // fill it entirely and starve later evidence.
+    const recordsLeft = sliced.length - index;
+    const textBudget = recordsLeft > 1 ? Math.floor(remaining / recordsLeft) : remaining;
+    const clipped = textSerialized > textBudget;
     let nextText = text;
     if (clipped) {
-      if (remaining <= 0) nextText = '';
+      if (textBudget <= 0) nextText = '';
       else {
-        const estimate = Math.floor((text.length * remaining) / Math.max(1, textSerialized));
+        const estimate = Math.floor((text.length * textBudget) / Math.max(1, textSerialized));
         nextText = `${text.slice(0, Math.max(0, estimate - 1))}…`;
-        while (nextText.length > 1 && serializedLength(nextText) > remaining) nextText = `${nextText.slice(0, -2)}…`;
+        while (nextText.length > 1 && serializedLength(nextText) > textBudget) nextText = `${nextText.slice(0, -2)}…`;
       }
     }
     const bounded = { ...record, text: nextText };
@@ -937,7 +944,7 @@ export async function collect(urls, options = {}) {
 export async function searchQuery(query, options = {}) {
   const budget = createBudget(options);
   const maxCandidates = Number.isSafeInteger(options.maxCandidates) && options.maxCandidates >= 0 ? Math.min(options.maxCandidates, 20) : 10;
-  const policy = options.policy ?? (options.allowHostedKeyless === true || process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === '1' ? { allowHostedKeyless: true } : {});
+  const policy = options.policy ?? { allowHostedKeyless: resolveAllowHostedKeyless(options.allowHostedKeyless === true) };
   const found = await discover(query, { ...options, budget, maxCandidates, policy });
   const candidates = found.candidates.slice(0, maxCandidates);
   // Published candidates are redacted like record URLs; retrieval uses the originals.
@@ -997,7 +1004,7 @@ function safeRedact(url) {
 }
 
 function providerRows(options) {
-  const policy = { allowHostedKeyless: options.allowHostedKeyless === true || process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === '1' };
+  const policy = { allowHostedKeyless: resolveAllowHostedKeyless(options.allowHostedKeyless === true) };
   return PROVIDER_REGISTRY.map((provider) => ({
     id: provider.id,
     hosting: provider.hosting,

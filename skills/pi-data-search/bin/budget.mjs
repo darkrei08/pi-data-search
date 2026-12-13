@@ -2,6 +2,9 @@
 // and cumulative attempt/byte accounting shared by discovery and retrieval.
 // The CLI emits JSON.stringify(result, null, 2); the budget measures exactly
 // that representation in UTF-8 bytes, not UTF-16 characters of a compact form.
+import { readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 export const DEFAULT_DEADLINE_MS = 120_000;
 
@@ -46,4 +49,30 @@ export function createBudget(options = {}) {
     },
   };
   return budget;
+}
+
+// Operator policy channel shared by every transport (CLI, Pi extension,
+// workflow children). Sources, highest authority first: explicit CLI flag /
+// env RESEARCH_ALLOW_HOSTED_KEYLESS, then the operator settings file
+// extensionSettings["pi-data-search"] under the agent directory. Semantics
+// are deny-wins: an explicit false in either layer (settings false, env
+// "0"/"false") vetoes enables from the other layer, so an intended operator
+// denial cannot be silently overridden. Anything else (unset, malformed
+// file, non-boolean values) fails closed. Tool arguments never reach here.
+export function readOperatorSettings() {
+  try {
+    const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), '.pi', 'agent');
+    const parsed = JSON.parse(readFileSync(join(agentDir, 'settings.json'), 'utf8'));
+    const namespace = parsed?.extensionSettings?.['pi-data-search'];
+    return namespace && typeof namespace === 'object' ? namespace : {};
+  } catch {
+    return {};
+  }
+}
+
+export function resolveAllowHostedKeyless(explicitEnable = false) {
+  const env = process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+  const fromSettings = readOperatorSettings().allowHostedKeyless;
+  if (env === '0' || env === 'false' || fromSettings === false) return false;
+  return explicitEnable === true || env === '1' || fromSettings === true;
 }

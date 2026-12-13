@@ -15,12 +15,22 @@ const cleanEnv = () => {
   }
 };
 
+// Isolate the operator settings channel from the developer's real
+// settings.json; policy tests override PI_CODING_AGENT_DIR per case.
+async function isolateAgentDir() {
+  const { mkdtempSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pds-behavior-agentdir-"));
+}
+
 let cachedTools;
 async function loadTools() {
-  // The extension guards against duplicate loads, so register exactly once
-  // per process and share the captured handlers across tests.
+  // Register once and share captured handlers across tests (speed only;
+  // repeat factory calls are covered by the multi-session test below).
   if (cachedTools) return cachedTools;
   cleanEnv();
+  await isolateAgentDir();
   const mod = await import("../extensions/research.ts");
   const tools = new Map();
   mod.default({ registerTool: (tool) => tools.set(tool.name, tool) });
@@ -90,6 +100,32 @@ test("operator settings file can enable hosted keyless (env-independent channel)
   }
 });
 
+test("explicit denial in one policy layer vetoes enable in the other", async () => {
+  const tools = await loadTools();
+  const { mkdtempSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "pds-agentdir-deny-"));
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const previousKeyless = process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+  process.env.PI_CODING_AGENT_DIR = dir;
+  try {
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ extensionSettings: { "pi-data-search": { allowHostedKeyless: true } } }));
+    process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = "0";
+    let bundle = parse(await tools.get("research_status").execute("td1", {}, undefined));
+    assert.equal(bundle.policy.allowHostedKeyless, false);
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ extensionSettings: { "pi-data-search": { allowHostedKeyless: false } } }));
+    process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = "1";
+    bundle = parse(await tools.get("research_status").execute("td2", {}, undefined));
+    assert.equal(bundle.policy.allowHostedKeyless, false);
+  } finally {
+    if (previous === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = previous;
+    if (previousKeyless === undefined) delete process.env.RESEARCH_ALLOW_HOSTED_KEYLESS;
+    else process.env.RESEARCH_ALLOW_HOSTED_KEYLESS = previousKeyless;
+  }
+});
+
 test("oversized query and URL are rejected as BAD_INPUT before the engine", async () => {
   const tools = await loadTools();
   const search = await tools.get("research_search").execute("t3", { query: "x".repeat(1001) }, undefined);
@@ -99,12 +135,21 @@ test("oversized query and URL are rejected as BAD_INPUT before the engine", asyn
   assert.equal(parse(read).code, "BAD_INPUT");
 });
 
-test("second load is a no-op (duplicate discovery guard)", async () => {
+test("second session in same process registers all tools (no global suppression)", async () => {
   assert.equal((await loadTools()).size, 3);
   const mod = await import("../extensions/research.ts");
   const again = new Map();
   mod.default({ registerTool: (tool) => again.set(tool.name, tool) });
-  assert.equal(again.size, 0);
+  assert.deepEqual([...again.keys()].sort(), ["research_read", "research_search", "research_status"]);
+});
+
+test("repeat call with the same api is idempotent (same three names)", async () => {
+  const mod = await import("../extensions/research.ts");
+  const tools = new Map();
+  const api = { registerTool: (tool) => tools.set(tool.name, tool) };
+  mod.default(api);
+  mod.default(api);
+  assert.deepEqual([...tools.keys()].sort(), ["research_read", "research_search", "research_status"]);
 });
 
 test("caller bounds above operator ceilings are clamped, not honored", async () => {
@@ -116,7 +161,9 @@ test("caller bounds above operator ceilings are clamped, not honored", async () 
     (() => { const c = new AbortController(); c.abort(); return c.signal; })(),
   );
   const bundle = parse(result);
-  assert.equal(bundle.status, "failed");
+  // Pre-aborted signal may surface as cancelled or failed depending on
+  // where the engine observes it; both prove the call did not succeed.
+  assert.ok(bundle.status === "failed" || bundle.status === "cancelled", bundle.status);
   assert.ok(result.details.elapsedMs >= 0);
   assert.ok(result.details.outputBytes > 0);
   cleanEnv();

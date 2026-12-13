@@ -18,8 +18,11 @@ test('extension registers exactly the three research tools over the shared engin
 test('extension cannot be turned into a policy bypass by tool arguments', () => {
   assert.doesNotMatch(extensionSource, /allowPrivateNetwork/);
   assert.doesNotMatch(extensionSource, /child_process|spawnSync|execFile|exec\(/);
-  // Hosted-keyless authorization is operator env configuration, never a tool parameter.
-  assert.match(extensionSource, /process\.env\.RESEARCH_ALLOW_HOSTED_KEYLESS/);
+  // Hosted-keyless authorization is operator configuration resolved in the
+  // shared budget module (env + settings file, deny-wins), never a tool parameter.
+  const budgetSource = readFileSync(new URL('../skills/pi-data-search/bin/budget.mjs', import.meta.url), 'utf8');
+  assert.match(budgetSource, /process\.env\.RESEARCH_ALLOW_HOSTED_KEYLESS/);
+  assert.match(extensionSource, /resolveAllowHostedKeyless\(\)/);
   assert.doesNotMatch(extensionSource, /allowHostedKeyless:\s*params\./);
   assert.doesNotMatch(extensionSource, /params\.\w*[Pp]olicy/);
   assert.doesNotMatch(extensionSource, /allowPaidProviders:\s*true/);
@@ -35,10 +38,12 @@ test('package manifest publishes the extension with host-provided peers', () => 
   assert.equal(pkg.dependencies?.typebox, undefined);
 });
 
-test('project-local shim re-exports the canonical module, guarded against double load', () => {
+test('project-local shim re-exports the canonical module; duplicates resolve first-wins in Pi', () => {
   // Repo sessions discover .pi/extensions/*; installed packages use
-  // pi.extensions. Both can fire in this repo: the canonical module guards
-  // with a Symbol.for flag so the second load is a no-op, not a conflict.
+  // pi.extensions. Both can fire in this repo: Pi 1.10 merges tools
+  // first-wins by name and same-extension registerTool overwrites, so the
+  // module needs no duplicate guard (a Symbol.for/globalThis flag would
+  // suppress registration in other sessions sharing the process).
   assert.match(projectLocalSource, /from "\.\.\/\.\.\/extensions\/research\.ts"/);
-  assert.match(extensionSource, /Symbol\.for\("pi-data-search\.researchExtension"\)/);
+  assert.doesNotMatch(extensionSource, /Symbol\.for\("pi-data-search\.researchExtension"\)/);
 });

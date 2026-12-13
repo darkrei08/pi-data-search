@@ -8,27 +8,21 @@
 // effective session settings) so call-supplied overrides cannot widen policy,
 // and so policy reaches child sessions on transports that spawn fresh
 // processes without the parent environment (e.g. Herdr panes).
-import { readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import { Type } from "typebox";
+import { readOperatorSettings, resolveAllowHostedKeyless } from "../skills/pi-data-search/bin/budget.mjs";
 import { collect, searchQuery } from "../skills/pi-data-search/bin/search.mjs";
 import { PROVIDER_REGISTRY, providerStatus } from "../skills/pi-data-search/bin/discovery.mjs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 function operatorSettings(): Record<string, unknown> {
-  try {
-    const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(homedir(), ".pi", "agent");
-    const parsed = JSON.parse(readFileSync(join(agentDir, "settings.json"), "utf8")) as { extensionSettings?: Record<string, unknown> };
-    const namespace = parsed.extensionSettings?.["pi-data-search"];
-    return namespace && typeof namespace === "object" ? (namespace as Record<string, unknown>) : {};
-  } catch {
-    return {};
-  }
+  return readOperatorSettings() as Record<string, unknown>;
 }
 
+// Shared resolver (bin/budget.mjs): deny-wins across env and settings file,
+// so an explicit operator denial in one layer cannot be overridden by the
+// other. See resolveAllowHostedKeyless for the full precedence matrix.
 function operatorAllowHostedKeyless(): boolean {
-  return process.env.RESEARCH_ALLOW_HOSTED_KEYLESS === "1" || operatorSettings().allowHostedKeyless === true;
+  return resolveAllowHostedKeyless();
 }
 
 function operatorCeiling(name: string, fallback: number, hardMax: number): number {
@@ -110,14 +104,11 @@ function failureResult(error: unknown, startedAt?: number) {
 }
 
 export default function researchExtension(pi: ExtensionAPI) {
-  // Duplicate-load guard: Pi may discover this module twice in this repo
-  // (project-local .pi/extensions shim + package pi.extensions). The second
-  // load must be a no-op instead of a duplicate-tool registration conflict.
-  // Symbol.for is shared across module instances; globalThis is per-session.
-  const guardKey = Symbol.for("pi-data-search.researchExtension");
-  const guard = globalThis as Record<symbol, unknown>;
-  if (guard[guardKey]) return;
-  guard[guardKey] = true;
+  // No duplicate-load guard: Pi 1.10 merges extension tools first-wins by
+  // name (runner.js getAllTools), and registerTool overwrites same-name
+  // entries within one extension. A process-global flag would suppress
+  // registration in unrelated sessions sharing the process, and poison
+  // retries after a partial registration failure.
   pi.registerTool({
     name: "research_search",
     label: "Research Search",
