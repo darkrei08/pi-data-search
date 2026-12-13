@@ -15,11 +15,16 @@ const cleanEnv = () => {
   }
 };
 
+let cachedTools;
 async function loadTools() {
+  // The extension guards against duplicate loads, so register exactly once
+  // per process and share the captured handlers across tests.
+  if (cachedTools) return cachedTools;
   cleanEnv();
   const mod = await import("../extensions/research.ts");
   const tools = new Map();
   mod.default({ registerTool: (tool) => tools.set(tool.name, tool) });
+  cachedTools = tools;
   return tools;
 }
 
@@ -70,6 +75,14 @@ test("oversized query and URL are rejected as BAD_INPUT before the engine", asyn
   assert.equal(search.details.status, "failed");
   const read = await tools.get("research_read").execute("t4", { url: "https://example.com/" + "x".repeat(4100) }, undefined);
   assert.equal(parse(read).code, "BAD_INPUT");
+});
+
+test("second load is a no-op (duplicate discovery guard)", async () => {
+  assert.equal((await loadTools()).size, 3);
+  const mod = await import("../extensions/research.ts");
+  const again = new Map();
+  mod.default({ registerTool: (tool) => again.set(tool.name, tool) });
+  assert.equal(again.size, 0);
 });
 
 test("caller bounds above operator ceilings are clamped, not honored", async () => {

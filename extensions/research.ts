@@ -89,6 +89,14 @@ function failureResult(error: unknown, startedAt?: number) {
 }
 
 export default function researchExtension(pi: ExtensionAPI) {
+  // Duplicate-load guard: Pi may discover this module twice in this repo
+  // (project-local .pi/extensions shim + package pi.extensions). The second
+  // load must be a no-op instead of a duplicate-tool registration conflict.
+  // Symbol.for is shared across module instances; globalThis is per-session.
+  const guardKey = Symbol.for("pi-data-search.researchExtension");
+  const guard = globalThis as Record<symbol, unknown>;
+  if (guard[guardKey]) return;
+  guard[guardKey] = true;
   pi.registerTool({
     name: "research_search",
     label: "Research Search",
