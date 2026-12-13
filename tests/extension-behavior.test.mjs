@@ -17,8 +17,8 @@ const cleanEnv = () => {
 
 let cachedTools;
 async function loadTools() {
-  // The extension guards against duplicate loads, so register exactly once
-  // per process and share the captured handlers across tests.
+  // Register once and share captured handlers across tests (speed only;
+  // repeat factory calls are covered by the multi-session test below).
   if (cachedTools) return cachedTools;
   cleanEnv();
   const mod = await import("../extensions/research.ts");
@@ -99,12 +99,21 @@ test("oversized query and URL are rejected as BAD_INPUT before the engine", asyn
   assert.equal(parse(read).code, "BAD_INPUT");
 });
 
-test("second load is a no-op (duplicate discovery guard)", async () => {
+test("second session in same process registers all tools (no global suppression)", async () => {
   assert.equal((await loadTools()).size, 3);
   const mod = await import("../extensions/research.ts");
   const again = new Map();
   mod.default({ registerTool: (tool) => again.set(tool.name, tool) });
-  assert.equal(again.size, 0);
+  assert.deepEqual([...again.keys()].sort(), ["research_read", "research_search", "research_status"]);
+});
+
+test("repeat call with the same api is idempotent (same three names)", async () => {
+  const mod = await import("../extensions/research.ts");
+  const tools = new Map();
+  const api = { registerTool: (tool) => tools.set(tool.name, tool) };
+  mod.default(api);
+  mod.default(api);
+  assert.deepEqual([...tools.keys()].sort(), ["research_read", "research_search", "research_status"]);
 });
 
 test("caller bounds above operator ceilings are clamped, not honored", async () => {
@@ -116,7 +125,9 @@ test("caller bounds above operator ceilings are clamped, not honored", async () 
     (() => { const c = new AbortController(); c.abort(); return c.signal; })(),
   );
   const bundle = parse(result);
-  assert.equal(bundle.status, "failed");
+  // Pre-aborted signal may surface as cancelled or failed depending on
+  // where the engine observes it; both prove the call did not succeed.
+  assert.ok(bundle.status === "failed" || bundle.status === "cancelled", bundle.status);
   assert.ok(result.details.elapsedMs >= 0);
   assert.ok(result.details.outputBytes > 0);
   cleanEnv();

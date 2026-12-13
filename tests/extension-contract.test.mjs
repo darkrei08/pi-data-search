@@ -35,10 +35,12 @@ test('package manifest publishes the extension with host-provided peers', () => 
   assert.equal(pkg.dependencies?.typebox, undefined);
 });
 
-test('project-local shim re-exports the canonical module, guarded against double load', () => {
+test('project-local shim re-exports the canonical module; duplicates resolve first-wins in Pi', () => {
   // Repo sessions discover .pi/extensions/*; installed packages use
-  // pi.extensions. Both can fire in this repo: the canonical module guards
-  // with a Symbol.for flag so the second load is a no-op, not a conflict.
+  // pi.extensions. Both can fire in this repo: Pi 1.10 merges tools
+  // first-wins by name and same-extension registerTool overwrites, so the
+  // module needs no duplicate guard (a Symbol.for/globalThis flag would
+  // suppress registration in other sessions sharing the process).
   assert.match(projectLocalSource, /from "\.\.\/\.\.\/extensions\/research\.ts"/);
-  assert.match(extensionSource, /Symbol\.for\("pi-data-search\.researchExtension"\)/);
+  assert.doesNotMatch(extensionSource, /Symbol\.for\("pi-data-search\.researchExtension"\)/);
 });

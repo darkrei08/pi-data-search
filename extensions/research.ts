@@ -110,14 +110,11 @@ function failureResult(error: unknown, startedAt?: number) {
 }
 
 export default function researchExtension(pi: ExtensionAPI) {
-  // Duplicate-load guard: Pi may discover this module twice in this repo
-  // (project-local .pi/extensions shim + package pi.extensions). The second
-  // load must be a no-op instead of a duplicate-tool registration conflict.
-  // Symbol.for is shared across module instances; globalThis is per-session.
-  const guardKey = Symbol.for("pi-data-search.researchExtension");
-  const guard = globalThis as Record<symbol, unknown>;
-  if (guard[guardKey]) return;
-  guard[guardKey] = true;
+  // No duplicate-load guard: Pi 1.10 merges extension tools first-wins by
+  // name (runner.js getAllTools), and registerTool overwrites same-name
+  // entries within one extension. A process-global flag would suppress
+  // registration in unrelated sessions sharing the process, and poison
+  // retries after a partial registration failure.
   pi.registerTool({
     name: "research_search",
     label: "Research Search",
