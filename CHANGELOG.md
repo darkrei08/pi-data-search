@@ -5,6 +5,13 @@ Keep a Changelog; versions follow SemVer. The publish workflow
 (`.github/workflows/publish.yml`) extracts the section matching the pushed
 tag (`v<version>` must equal `package.json` version).
 
+## [1.0.1] - 2026-12-13
+
+First release published automatically via GitHub Actions Trusted
+Publishing (OIDC, no npm token). No functional changes since 1.0.0;
+1.0.0 was published manually to bootstrap the trusted-publisher
+connection.
+
 ## [1.0.0] - 2026-12-13
 
 First stable release. Native Pi research extension plus zero-dependency Node
