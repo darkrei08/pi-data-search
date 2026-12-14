@@ -33,6 +33,26 @@ Known limitations (non-blocking, tracked):
 2. Role-only child propagation depends on upstream trust/layering; deterministic call-site recipe (selector + tools by name) verified incl. headless.
 3. Parallel collect stays sequential-default until live quota evidence (T02/#10).
 
+## v1.0.2 pre-release stabilization (2026-12-14, dev e9ce849)
+
+No tag/release until operator authorization. Gates:
+
+| Check | Result | Evidence |
+|---|---|---|
+| Suite (local Node 22) | PASS 109/109 | includes duplicate-load ownership tests |
+| GGA per commit | PASS | hooks on f002187/21e2798/82be2c5/e9ce849 |
+| npm pkg fix / pack | PASS | bin entry stable under `npm pkg fix`; tarball builds from dev |
+| Clean tarball install smoke | PASS | pnpm add tarball (temp consumer): bin resolves, `status --json` exit 0 |
+| Mixed copies (shim + npm package) | PARTIAL | Pi dedupes same-name packages before registration (global wins, verified with probe tarballs E5/E7/E8). Cross-copy extension conflicts: second copy yields only with same-package same-version evidence (sourceInfo baseDir manifest); otherwise Pi diagnostic stands. Old published 1.0.1 copy has no yield — shim-first sessions still fail until this fix ships |
+| pi-dotenv canonical pin | PASS | PR #24 merged (DATA_SEARCH_REF=ab1052b=v1.0.1 gitHead); sync note PR #25 open |
+| APEL Discover fresh live run | NOT RUN | parent Pi runtime stale (restart via bare `pi` required); adapter tests 11/11 in pi-product-engineering; historical LIVE PASS 2026-12-13 in capability matrix |
+| Independent delegated review | NOT RUN | workflow/subagent dispatch blocked by stale parent runtime |
+
+Release step (when authorized): bump version + CHANGELOG section on main,
+tag `vX.Y.Z` (Trusted Publishing), then bump `DATA_SEARCH_REF` in
+pi-dotenv `setup_env.sh` to the release commit (drift check:
+`npm view pi-data-search@latest gitHead`).
+
 ## Next actions (ranked)
 
 1. PDS09-D: sufficiency verdict from records/failures/omitted signals.

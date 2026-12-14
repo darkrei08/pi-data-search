@@ -5,6 +5,16 @@ Keep a Changelog; versions follow SemVer. The publish workflow
 (`.github/workflows/publish.yml`) extracts the section matching the pushed
 tag (`v<version>` must equal `package.json` version).
 
+## [Unreleased]
+
+### Fixed
+
+- Extension duplicate-load: a second copy yields only when the existing
+  tools prove same-package same-version ownership via sourceInfo;
+  unrelated or different-version owners keep Pi's conflict diagnostic.
+- `bin` target normalized (no `./` prefix) so npm no longer
+  auto-corrects the entry at publish time.
+
 ## [1.0.1] - 2026-12-13
 
 First release published automatically via GitHub Actions Trusted
