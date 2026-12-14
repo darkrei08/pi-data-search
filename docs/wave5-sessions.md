@@ -18,8 +18,10 @@ Three outer layers, none in the workflow core ceiling
 1. **Registration discovery (this repo, fixed in PR #35):** repo sessions
    discover `.pi/extensions/*`; installed packages use
    `package.json` `pi.extensions`. Both firing caused duplicate-tool
-   conflicts and no live registration. Fix: shim restored +
-   `Symbol.for` duplicate-load guard in the canonical module.
+   conflicts and no live registration. Historical fix (superseded): shim
+   restored + `Symbol.for` duplicate-load guard. Both were later removed:
+   the guard suppressed registration across sessions, and the shim as a
+   second configured copy aborts the session (single-install contract).
 2. **Live identity preflight (pi-herdr-orchestration):** exact-string
    match of the extension selector against live capabilities. In repo
    sessions the live identity is the shim path; the canonical path is

@@ -14,24 +14,26 @@ Verified root-cause chain for "research tools missing in workflow children":
    first-wins by name. The previous `Symbol.for`/`globalThis` guard was therefore
    unnecessary and harmful (suppresses registration in other sessions sharing the
    process; poisons retries after partial failure). **Removed.**
+   (2026-12-14 correction: duplicate loads are not harmless on Pi 1.10.0 —
+   the second copy fails its load and aborts the session; see
+   `docs/release-checklist.md`.)
 2. Workflow children load only selector-listed extensions. Selectors flow through
    layers (role-settings defaults → workflow settings → role → call); `!*` resets
-   wipe earlier selections, so a shim selector must land after the last reset.
+   wipe earlier selections. (Superseded: no shim selector may be used any more;
+   children receive the tools from the installed package by name.)
 3. **Tools are opt-in by name** in child configuration. Defaults
    (`tools: ["tool_search"]` + MCP layers) never name `research_*`, so even a
    correctly selected extension exposes no research tools to the child model.
-4. Authorization is fail-closed against live parent capabilities: project-scope
-   shim is authorized only in trusted projects; unmatched selectors are dropped
-   (or rejected by pi-herdr-orchestration preflight with an explicit error).
+4. Authorization is fail-closed against live parent capabilities; unmatched
+   selectors are dropped (or rejected by pi-herdr-orchestration preflight with
+   an explicit error). The project-scope shim mechanism this section used is
+   removed (single-install contract).
 
-Verified recipe (delegated researcher child, fresh process per run):
-
-```js
-agent(prompt, {
-  role: "researcher",
-  extensions: ["!*", "builtin:codemode", "builtin:tool-search", "builtin:mcp", "<abs path>/.pi/extensions/research.ts"],
-  tools: ["read", "tool_search", "ls", "grep", "find", "web_search", "research_search", "research_read", "research_status"],
-})
+Historical recipe (superseded 2026-12-14 — do not use; the middle
+`extensions` selector is precisely the duplicate-install defect): a delegated
+researcher child named the three research tools explicitly and listed
+built-in extensions after a `!*` reset. Today the installed package provides
+the tools; name them at the call site and add no extension selector.
 ```
 
 Results (run `569930b7`): 10/10 cold probes returned real `research_status` JSON
