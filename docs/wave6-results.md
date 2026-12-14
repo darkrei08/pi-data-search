@@ -1,5 +1,7 @@
 # Wave 6 results — cold-start, budget attribution, policy
 
+> Historical record (2026-12-13). The `.pi/extensions/research.ts` selector prescribed here is superseded by the single-install contract: exactly one installed pi-data-search copy owns the research tools per session (see README "Consumer surface" and `docs/release-checklist.md`).
+
 Date: 2026-12-13. Branch: `fix/cold-start-guard` (PR #37, base `dev` 20b42d2).
 Pi: 1.10.0. PiWorkflow installed: 6.4.0 (repo checkout 6.3.0 — behavior verified on installed dist).
 

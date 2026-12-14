@@ -1,5 +1,7 @@
 # Wave 5 — session results and propagation acceptance
 
+> Historical record (2026-12-13). The shim-based propagation described here is superseded by the single-install contract: exactly one installed pi-data-search copy owns the research tools per session (see README "Consumer surface" and `docs/release-checklist.md`).
+
 Record of the multi-session Wave 5 close-out (2026-12-13): an independent
 consultant session (`cliproxyapi/gpt-6.1-terra:medium`, Herdr pane
 `terra-consult`) dialoguing with the master session via the

@@ -45,16 +45,17 @@ test("registers exactly the three native tools", async () => {
   assert.deepEqual([...tools.keys()].sort(), ["research_read", "research_search", "research_status"]);
 });
 
-test("factory registers under the real Pi load lifecycle (no readable registry)", async () => {
+test("factory registers all three tools directly and propagates registration errors", async () => {
   await loadTools();
   const mod = await import("../extensions/research.ts");
   const names = ["research_search", "research_read", "research_status"];
-  // Pi 1.10 throws from getAllTools during extension loading, so a second
-  // configured copy cannot detect or yield to the first: the factory always
-  // registers and Pi's duplicate diagnostic fails the invalid installation.
+  // The factory performs no registry read (Pi does not expose one during
+  // extension loading; the contract test asserts no such call exists in the
+  // source). A second configured copy therefore always registers its tools
+  // and Pi's duplicate diagnostic fails the invalid installation — covered
+  // by live runtime acceptance, not by this unit test.
   const registered = [];
   const loadTimeApi = {
-    getAllTools: () => { throw new Error("Extension runtime not initialized. Action methods cannot be called during extension loading."); },
     registerTool: (tool) => registered.push(tool.name),
   };
   assert.doesNotThrow(() => mod.default(loadTimeApi));
