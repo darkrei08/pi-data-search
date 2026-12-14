@@ -10,7 +10,7 @@ test('extension registers exactly the three research tools over the shared engin
   for (const name of ['research_search', 'research_read', 'research_status']) {
     assert.equal(extensionSource.split(`name: "${name}"`).length - 1, 1, name);
   }
-  assert.equal((extensionSource.match(/registerTool\(/g) ?? []).length, 3);
+  assert.equal((extensionSource.match(/register\(\{/g) ?? []).length, 3);
   assert.match(extensionSource, /from "\.\.\/skills\/pi-data-search\/bin\/search\.mjs"/);
   assert.match(extensionSource, /from "\.\.\/skills\/pi-data-search\/bin\/discovery\.mjs"/);
 });
@@ -40,10 +40,10 @@ test('package manifest publishes the extension with host-provided peers', () => 
 
 test('project-local shim re-exports the canonical module; duplicates resolve first-wins in Pi', () => {
   // Repo sessions discover .pi/extensions/*; installed packages use
-  // pi.extensions. Both can fire in this repo: Pi 1.10 merges tools
-  // first-wins by name and same-extension registerTool overwrites, so the
-  // module needs no duplicate guard (a Symbol.for/globalThis flag would
-  // suppress registration in other sessions sharing the process).
+  // pi.extensions. Both can fire in this repo: Pi 1.10 throws a load-time
+  // conflict for the second copy's tools, so the module yields per-tool on
+  // conflict (a Symbol.for/globalThis flag would suppress registration in
+  // other sessions sharing the process).
   assert.match(projectLocalSource, /from "\.\.\/\.\.\/extensions\/research\.ts"/);
   assert.doesNotMatch(extensionSource, /Symbol\.for\("pi-data-search\.researchExtension"\)/);
 });

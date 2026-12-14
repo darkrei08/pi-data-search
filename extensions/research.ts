@@ -104,12 +104,20 @@ function failureResult(error: unknown, startedAt?: number) {
 }
 
 export default function researchExtension(pi: ExtensionAPI) {
-  // No duplicate-load guard: Pi 1.10 merges extension tools first-wins by
-  // name (runner.js getAllTools), and registerTool overwrites same-name
-  // entries within one extension. A process-global flag would suppress
-  // registration in unrelated sessions sharing the process, and poison
-  // retries after a partial registration failure.
-  pi.registerTool({
+  // No process-global duplicate guard (it would suppress registration in
+  // unrelated sessions sharing the process and poison retries). But when
+  // two copies of this extension load in one session (project-local
+  // selector plus the installed npm package), Pi throws a load-time
+  // conflict for the second copy; yield to the first registration instead
+  // of failing the session. Other errors still propagate.
+  const register = (def: Parameters<ExtensionAPI["registerTool"]>[0]) => {
+    try {
+      pi.registerTool(def);
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.includes("conflicts with")) throw error;
+    }
+  };
+  register({
     name: "research_search",
     label: "Research Search",
     description: "Search the web and return a bounded evidence bundle (records with citations, failures, operational status). Candidates are not evidence; only retrieved records are.",
@@ -144,7 +152,7 @@ export default function researchExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerTool({
+  register({
     name: "research_read",
     label: "Research Read",
     description: "Fetch one known public URL and return it as a bounded evidence record with citation. Private-network and credential-bearing destinations are refused by the engine.",
@@ -176,7 +184,7 @@ export default function researchExtension(pi: ExtensionAPI) {
     },
   });
 
-  pi.registerTool({
+  register({
     name: "research_status",
     label: "Research Status",
     description: "Report passive discovery-provider status (registered/configured/allowed) under current operator policy. Never probes the network or sends queries.",

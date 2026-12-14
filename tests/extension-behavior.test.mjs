@@ -45,6 +45,17 @@ test("registers exactly the three native tools", async () => {
   assert.deepEqual([...tools.keys()].sort(), ["research_read", "research_search", "research_status"]);
 });
 
+test("second copy yields on Pi tool-registration conflict instead of failing load", async () => {
+  await loadTools();
+  const mod = await import("../extensions/research.ts");
+  const conflicting = {
+    registerTool: (tool) => { throw new Error(`Tool "${tool.name}" conflicts with /other/extensions/research.ts`); },
+  };
+  assert.doesNotThrow(() => mod.default(conflicting));
+  const broken = { registerTool: () => { throw new Error("boom"); } };
+  assert.throws(() => mod.default(broken), /boom/);
+});
+
 test("research_status is passive, splits discovery/retrieval, never unknown overall", async () => {
   const tools = await loadTools();
   const result = await tools.get("research_status").execute("t1", {}, undefined);
