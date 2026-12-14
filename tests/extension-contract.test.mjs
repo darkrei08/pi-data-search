@@ -41,9 +41,10 @@ test('package manifest publishes the extension with host-provided peers', () => 
 test('project-local shim re-exports the canonical module; duplicates resolve first-wins in Pi', () => {
   // Repo sessions discover .pi/extensions/*; installed packages use
   // pi.extensions. Both can fire in this repo: Pi 1.10 throws a load-time
-  // conflict for the second copy's tools, so the module yields per-tool on
-  // conflict (a Symbol.for/globalThis flag would suppress registration in
-  // other sessions sharing the process).
+  // conflict for the second copy's tools, so the module yields per-tool
+  // only with same-package same-version ownership evidence from
+  // sourceInfo (a Symbol.for/globalThis flag would suppress registration
+  // in other sessions sharing the process).
   assert.match(projectLocalSource, /from "\.\.\/\.\.\/extensions\/research\.ts"/);
   assert.doesNotMatch(extensionSource, /Symbol\.for\("pi-data-search\.researchExtension"\)/);
 });

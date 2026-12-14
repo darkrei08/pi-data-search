@@ -8,6 +8,9 @@
 // effective session settings) so call-supplied overrides cannot widen policy,
 // and so policy reaches child sessions on transports that spawn fresh
 // processes without the parent environment (e.g. Herdr panes).
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
 import { readOperatorSettings, resolveAllowHostedKeyless } from "../skills/pi-data-search/bin/budget.mjs";
 import { collect, searchQuery } from "../skills/pi-data-search/bin/search.mjs";
@@ -23,6 +26,23 @@ function operatorSettings(): Record<string, unknown> {
 // other. See resolveAllowHostedKeyless for the full precedence matrix.
 function operatorAllowHostedKeyless(): boolean {
   return resolveAllowHostedKeyless();
+}
+
+interface PackageIdentity { name: string; version: string }
+
+function readPackageIdentity(packageJsonUrl: URL): PackageIdentity | undefined {
+  try {
+    const parsed = JSON.parse(readFileSync(packageJsonUrl, "utf8")) as { name?: unknown; version?: unknown };
+    return typeof parsed.name === "string" && typeof parsed.version === "string"
+      ? { name: parsed.name, version: parsed.version }
+      : undefined;
+  } catch { return undefined; }
+}
+
+function samePackageIdentity(baseDir: string | undefined, own: PackageIdentity): boolean {
+  if (!baseDir) return false;
+  const other = readPackageIdentity(pathToFileURL(join(baseDir, "package.json")));
+  return other?.name === own.name && other?.version === own.version;
 }
 
 function operatorCeiling(name: string, fallback: number, hardMax: number): number {
@@ -104,18 +124,21 @@ function failureResult(error: unknown, startedAt?: number) {
 }
 
 export default function researchExtension(pi: ExtensionAPI) {
-  // No process-global duplicate guard (it would suppress registration in
-  // unrelated sessions sharing the process and poison retries). But when
-  // two copies of this extension load in one session (project-local
-  // selector plus the installed npm package), Pi throws a load-time
-  // conflict for the second copy; yield to the first registration instead
-  // of failing the session. Other errors still propagate.
+  // Duplicate-load handling (no process-global guard: it would suppress
+  // registration in unrelated sessions sharing the process and poison
+  // retries). Pi fails session load when two extensions register the same
+  // tool name. Yielding is only safe with ownership evidence: the existing
+  // tool's sourceInfo.baseDir/package.json must name this same package at
+  // this same version as this module's own package.json. Any other
+  // existing owner (unrelated extension, different version, unreadable
+  // manifest) registers normally and Pi's conflict diagnostic stands.
+  const ownPackage = readPackageIdentity(new URL("../package.json", import.meta.url));
+  let existingTools: ReturnType<ExtensionAPI["getAllTools"]> | undefined;
+  try { existingTools = pi.getAllTools(); } catch { existingTools = undefined; }
   const register = (def: Parameters<ExtensionAPI["registerTool"]>[0]) => {
-    try {
-      pi.registerTool(def);
-    } catch (error) {
-      if (!(error instanceof Error) || !error.message.includes("conflicts with")) throw error;
-    }
+    const existing = existingTools?.find((tool) => tool.name === def.name);
+    if (existing && ownPackage && samePackageIdentity(existing.sourceInfo?.baseDir, ownPackage)) return;
+    pi.registerTool(def);
   };
   register({
     name: "research_search",
