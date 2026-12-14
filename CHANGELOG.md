@@ -11,11 +11,12 @@ tag (`v<version>` must equal `package.json` version).
 
 - Duplicate extension loads are eliminated instead of reconciled. Pi 1.10
   loads project `.pi/extensions` before user-scope packages, fails the
-  second copy's load with three tool conflicts, and cannot expose
-  `getAllTools()` while extensions load, so no in-extension yield can run.
-  The project-local shim is removed: one installed copy owns the tools.
-  Yielding by same-package name stays best effort where the registry is
-  readable (for example after `/reload`).
+  second copy's load with three tool conflicts, and does not expose the
+  tool registry while extensions load, so no in-extension yield can run
+  (the earlier sourceInfo yield was inert and is removed). The
+  project-local shim and duplicate extension selectors are removed: one
+  installed copy owns the tools, and invalid mixed installations keep
+  Pi's duplicate-tool diagnostic.
 - `bin` target normalized (no `./` prefix) so npm no longer
   auto-corrects the entry at publish time.
 

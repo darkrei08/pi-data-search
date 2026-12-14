@@ -1,4 +1,3 @@
 {
-  "extensions": ["../extensions/research.ts"],
   "tools": ["research_search", "research_read", "research_status"]
 }

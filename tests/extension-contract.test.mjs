@@ -9,7 +9,7 @@ test('extension registers exactly the three research tools over the shared engin
   for (const name of ['research_search', 'research_read', 'research_status']) {
     assert.equal(extensionSource.split(`name: "${name}"`).length - 1, 1, name);
   }
-  assert.equal((extensionSource.match(/register\(\{/g) ?? []).length, 3);
+  assert.equal((extensionSource.match(/pi\.registerTool\(\{/g) ?? []).length, 3);
   assert.match(extensionSource, /from "\.\.\/skills\/pi-data-search\/bin\/search\.mjs"/);
   assert.match(extensionSource, /from "\.\.\/skills\/pi-data-search\/bin\/discovery\.mjs"/);
 });
@@ -45,4 +45,7 @@ test('one install path only: no project-local duplicate of the extension', () =>
   // a developer session uses `pi -e ./extensions/research.ts`.
   assert.equal(existsSync(new URL('../.pi/extensions/research.ts', import.meta.url)), false);
   assert.doesNotMatch(extensionSource, /Symbol\.for\("pi-data-search\.researchExtension"\)/);
+  // No load-time ownership detection: Pi does not expose the tool registry
+  // while extensions load, so the factory must simply register its tools.
+  assert.doesNotMatch(extensionSource, /getAllTools|sourceInfo|readPackageIdentity/);
 });

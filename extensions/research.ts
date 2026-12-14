@@ -8,9 +8,6 @@
 // effective session settings) so call-supplied overrides cannot widen policy,
 // and so policy reaches child sessions on transports that spawn fresh
 // processes without the parent environment (e.g. Herdr panes).
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
 import { Type } from "typebox";
 import { readOperatorSettings, resolveAllowHostedKeyless } from "../skills/pi-data-search/bin/budget.mjs";
 import { collect, searchQuery } from "../skills/pi-data-search/bin/search.mjs";
@@ -26,26 +23,6 @@ function operatorSettings(): Record<string, unknown> {
 // other. See resolveAllowHostedKeyless for the full precedence matrix.
 function operatorAllowHostedKeyless(): boolean {
   return resolveAllowHostedKeyless();
-}
-
-interface PackageIdentity { name: string; version: string }
-
-function readPackageIdentity(packageJsonUrl: URL): PackageIdentity | undefined {
-  try {
-    const parsed = JSON.parse(readFileSync(packageJsonUrl, "utf8")) as { name?: unknown; version?: unknown };
-    return typeof parsed.name === "string" && typeof parsed.version === "string"
-      ? { name: parsed.name, version: parsed.version }
-      : undefined;
-  } catch { return undefined; }
-}
-
-// Same package name is the whole rule, deliberately not the version: a stale
-// local copy and an upgraded installed package must never fail the session,
-// and identical version strings do not prove identical code.
-function samePackageName(baseDir: string | undefined, own: PackageIdentity): boolean {
-  if (!baseDir) return false;
-  const other = readPackageIdentity(pathToFileURL(join(baseDir, "package.json")));
-  return other?.name === own.name;
 }
 
 function operatorCeiling(name: string, fallback: number, hardMax: number): number {
@@ -127,27 +104,14 @@ function failureResult(error: unknown, startedAt?: number) {
 }
 
 export default function researchExtension(pi: ExtensionAPI) {
-  // Duplicate-load handling (no process-global guard: it would suppress
-  // registration in unrelated sessions sharing the process and poison
-  // retries). Pi fails session load when two extensions register the same
-  // tool name. Yielding is only safe with ownership evidence: the existing
-  // tool's sourceInfo.baseDir/package.json must name this same package as
-  // this module's own package.json. Any other existing owner (unrelated
-  // extension, unreadable manifest) registers normally and Pi's conflict
-  // diagnostic stands. Best effort only: Pi 1.10 throws "Extension runtime
-  // not initialized" from getAllTools during extension loading, so this
-  // guard applies only where the registry is readable (for example after a
-  // reload). Two configured copies still fail the second copy's load, which
-  // is why the install must stay single-copy.
-  const ownPackage = readPackageIdentity(new URL("../package.json", import.meta.url));
-  let existingTools: ReturnType<ExtensionAPI["getAllTools"]> | undefined;
-  try { existingTools = pi.getAllTools(); } catch { existingTools = undefined; }
-  const register = (def: Parameters<ExtensionAPI["registerTool"]>[0]) => {
-    const existing = existingTools?.find((tool) => tool.name === def.name);
-    if (existing && ownPackage && samePackageName(existing.sourceInfo?.baseDir, ownPackage)) return;
-    pi.registerTool(def);
-  };
-  register({
+  // Single install path: exactly one copy of this extension per session.
+  // Pi 1.10 throws from the tool-registry query while extensions load ("Extension
+  // runtime not initialized"), so no ownership check can run at factory
+  // time; a second configured copy always fails its own load with Pi's
+  // duplicate-tool diagnostic, which is the desired signal for a genuinely
+  // invalid mixed installation. Do not add a project-local shim or a
+  // second package entry alongside the installed package.
+  pi.registerTool({
     name: "research_search",
     label: "Research Search",
     description: "Search the web and return a bounded evidence bundle (records with citations, failures, operational status). Candidates are not evidence; only retrieved records are.",
@@ -182,7 +146,7 @@ export default function researchExtension(pi: ExtensionAPI) {
     },
   });
 
-  register({
+  pi.registerTool({
     name: "research_read",
     label: "Research Read",
     description: "Fetch one known public URL and return it as a bounded evidence record with citation. Private-network and credential-bearing destinations are refused by the engine.",
@@ -214,7 +178,7 @@ export default function researchExtension(pi: ExtensionAPI) {
     },
   });
 
-  register({
+  pi.registerTool({
     name: "research_status",
     label: "Research Status",
     description: "Report passive discovery-provider status (registered/configured/allowed) under current operator policy. Never probes the network or sends queries.",

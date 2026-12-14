@@ -66,7 +66,7 @@ Firecrawl MCP, BrowserOS, and Lightpanda (retired, reference only) are Pi integr
 
 Two surfaces, one engine; output shapes are frozen by the test suite (`tests/operator-commands.test.mjs`, `tests/extension-contract.test.mjs`):
 
-1. **Native Pi extension** (`"pi": { "extensions": ["./extensions/research.ts"] }` in `package.json`): registers `research_search`, `research_read`, `research_status` in Pi sessions. This is the workflow-consumer surface: a delegated `researcher` child receives them when the call site lists the shim extension selector (after any `!*` reset) **and** names the three tools explicitly — child tool selection is opt-in by name.
+1. **Native Pi extension** (`"pi": { "extensions": ["./extensions/research.ts"] }` in `package.json`): registers `research_search`, `research_read`, `research_status` in Pi sessions. This is the workflow-consumer surface: a delegated `researcher` child receives them from the installed package when the call site names the three tools explicitly — child tool selection is opt-in by name. Exactly one copy may be configured per session: never add a project-local shim or an explicit local path next to the installed package, Pi fails the second copy's load.
 2. **CLI bin** (`pi-data-search`, declared in `package.json` `bin`): `search <query> --json`, `read <url> --json`, `status|providers|doctor --json`. Install puts the bin on PATH:
 
 ```bash
