@@ -23,10 +23,9 @@ Three outer layers, none in the workflow core ceiling
    the guard suppressed registration across sessions, and the shim as a
    second configured copy aborts the session (single-install contract).
 2. **Live identity preflight (pi-herdr-orchestration):** exact-string
-   match of the extension selector against live capabilities. In repo
-   sessions the live identity is the shim path; the canonical path is
-   rejected fail-closed. Correct once the selector uses the live
-   identity for the context.
+   match of the extension selector against live capabilities. (Superseded:
+   the shim path is no longer a live identity — no project-local extension
+   entrypoint exists; the installed package is the only identity.)
 3. **Operator env propagation (pi-herdr-orchestration#356):** Herdr
    transport child panes are fresh processes without parent env.
    Verified: parent process `/proc/<pid>/environ` had

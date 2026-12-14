@@ -9,7 +9,7 @@ Pi: 1.10.0. PiWorkflow installed: 6.4.0 (repo checkout 6.3.0 — behavior verifi
 
 Verified root-cause chain for "research tools missing in workflow children":
 
-1. Pi 1.10 duplicate extension loads are harmless by design: loader `registerTool`
+1. **Superseded claim:** duplicate extension loads were believed harmless by design: loader `registerTool`
    overwrites same-name entries in the extension Map; runner `getAllTools` merges
    first-wins by name. The previous `Symbol.for`/`globalThis` guard was therefore
    unnecessary and harmful (suppresses registration in other sessions sharing the
