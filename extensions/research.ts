@@ -39,10 +39,13 @@ function readPackageIdentity(packageJsonUrl: URL): PackageIdentity | undefined {
   } catch { return undefined; }
 }
 
-function samePackageIdentity(baseDir: string | undefined, own: PackageIdentity): boolean {
+// Same package name is the whole rule, deliberately not the version: a stale
+// local copy and an upgraded installed package must never fail the session,
+// and identical version strings do not prove identical code.
+function samePackageName(baseDir: string | undefined, own: PackageIdentity): boolean {
   if (!baseDir) return false;
   const other = readPackageIdentity(pathToFileURL(join(baseDir, "package.json")));
-  return other?.name === own.name && other?.version === own.version;
+  return other?.name === own.name;
 }
 
 function operatorCeiling(name: string, fallback: number, hardMax: number): number {
@@ -128,16 +131,20 @@ export default function researchExtension(pi: ExtensionAPI) {
   // registration in unrelated sessions sharing the process and poison
   // retries). Pi fails session load when two extensions register the same
   // tool name. Yielding is only safe with ownership evidence: the existing
-  // tool's sourceInfo.baseDir/package.json must name this same package at
-  // this same version as this module's own package.json. Any other
-  // existing owner (unrelated extension, different version, unreadable
-  // manifest) registers normally and Pi's conflict diagnostic stands.
+  // tool's sourceInfo.baseDir/package.json must name this same package as
+  // this module's own package.json. Any other existing owner (unrelated
+  // extension, unreadable manifest) registers normally and Pi's conflict
+  // diagnostic stands. Best effort only: Pi 1.10 throws "Extension runtime
+  // not initialized" from getAllTools during extension loading, so this
+  // guard applies only where the registry is readable (for example after a
+  // reload). Two configured copies still fail the second copy's load, which
+  // is why the install must stay single-copy.
   const ownPackage = readPackageIdentity(new URL("../package.json", import.meta.url));
   let existingTools: ReturnType<ExtensionAPI["getAllTools"]> | undefined;
   try { existingTools = pi.getAllTools(); } catch { existingTools = undefined; }
   const register = (def: Parameters<ExtensionAPI["registerTool"]>[0]) => {
     const existing = existingTools?.find((tool) => tool.name === def.name);
-    if (existing && ownPackage && samePackageIdentity(existing.sourceInfo?.baseDir, ownPackage)) return;
+    if (existing && ownPackage && samePackageName(existing.sourceInfo?.baseDir, ownPackage)) return;
     pi.registerTool(def);
   };
   register({

@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { readFileSync, existsSync } from 'node:fs';
 
 const extensionSource = readFileSync(new URL('../extensions/research.ts', import.meta.url), 'utf8');
-const projectLocalSource = readFileSync(new URL('../.pi/extensions/research.ts', import.meta.url), 'utf8');
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
 
 test('extension registers exactly the three research tools over the shared engine', () => {
@@ -38,13 +37,12 @@ test('package manifest publishes the extension with host-provided peers', () => 
   assert.equal(pkg.dependencies?.typebox, undefined);
 });
 
-test('project-local shim re-exports the canonical module; duplicates resolve first-wins in Pi', () => {
-  // Repo sessions discover .pi/extensions/*; installed packages use
-  // pi.extensions. Both can fire in this repo: Pi 1.10 throws a load-time
-  // conflict for the second copy's tools, so the module yields per-tool
-  // only with same-package same-version ownership evidence from
-  // sourceInfo (a Symbol.for/globalThis flag would suppress registration
-  // in other sessions sharing the process).
-  assert.match(projectLocalSource, /from "\.\.\/\.\.\/extensions\/research\.ts"/);
+test('one install path only: no project-local duplicate of the extension', () => {
+  // Two configured copies collide: Pi 1.10 fails the second extension's load
+  // because the tool names are already registered, and an extension cannot
+  // detect the duplicate on its own (getAllTools throws during extension
+  // loading). Repo and package installs must therefore stay single-copy;
+  // a developer session uses `pi -e ./extensions/research.ts`.
+  assert.equal(existsSync(new URL('../.pi/extensions/research.ts', import.meta.url)), false);
   assert.doesNotMatch(extensionSource, /Symbol\.for\("pi-data-search\.researchExtension"\)/);
 });

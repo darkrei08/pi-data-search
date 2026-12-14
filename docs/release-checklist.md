@@ -43,10 +43,13 @@ No tag/release until operator authorization. Gates:
 | GGA per commit | PASS | hooks on f002187/21e2798/82be2c5/e9ce849 |
 | npm pkg fix / pack | PASS | bin entry stable under `npm pkg fix`; tarball builds from dev |
 | Clean tarball install smoke | PASS | pnpm add tarball (temp consumer): bin resolves, `status --json` exit 0 |
-| Mixed copies (shim + npm package) | PARTIAL | Pi dedupes same-name packages before registration (global wins, verified with probe tarballs E5/E7/E8). Cross-copy extension conflicts: second copy yields only with same-package same-version evidence (sourceInfo baseDir manifest); otherwise Pi diagnostic stands. Old published 1.0.1 copy has no yield — shim-first sessions still fail until this fix ships |
-| pi-dotenv canonical pin | PASS | PR #24 merged (DATA_SEARCH_REF=ab1052b=v1.0.1 gitHead); sync note PR #25 open |
-| APEL Discover fresh live run | NOT RUN | parent Pi runtime stale (restart via bare `pi` required); adapter tests 11/11 in pi-product-engineering; historical LIVE PASS 2026-12-13 in capability matrix |
-| Independent delegated review | NOT RUN | workflow/subagent dispatch blocked by stale parent runtime |
+| Mixed copies (shim + npm package) | FAIL, fixed by removing the duplicate | Measured 2026-12-14 on Pi 1.10.0 with real copies, trusted project: project `.pi/extensions` loads **before** user-scope packages, so the second copy always fails with three tool conflicts (`research_search`/`read`/`status`) and the session aborts. `pi.getAllTools()` throws "Extension runtime not initialized" while extensions load, so the ownership yield cannot execute at load time (best effort only, e.g. after `/reload`); two copies inside one settings batch conflict as well (1.0.2 vs 1.0.1 measured). Remedy: project-local shim deleted; a fresh session in this worktree now loads one owner with 0 conflicts |
+| Ownership evidence | best effort | `sourceInfo.baseDir` is the package root (measured `/tmp/pds-rc-real/pkg`), never `.../extensions`; identity compares package name only, so a stale copy yields to an upgraded one wherever the registry is readable |
+| pi-dotenv canonical pin | PASS | PR #24 merged (DATA_SEARCH_REF=ab1052b=v1.0.1 gitHead); sync note PR #25 open — the generated project shim must be dropped as well, it duplicates the installed package |
+| APEL Discover fresh live run | NOT RUN | parent Pi runtime stale: workflow/subagent dispatch refuses to launch children; adapter tests 11/11; historical LIVE PASS 2026-12-13 |
+| Independent delegated review | CHANGES NEEDED, findings resolved | reviewer `baseDir` claim refuted by measurement (package root); the same-version/different-code ambiguity is confirmed and closed by the single-install rule (109/109 green after the change) |
+
+**v1.0.2 verdict: READY FOR RELEASE (code, tests, install topology verified) — release itself still BLOCKED on operator gates:** (1) relaunch the parent pane with bare `pi` to run the APEL Discover acceptance (dispatch refuses children from the stale runtime); (2) explicit authorization to merge `dev` into `main`, tag and publish. No tag, merge or publish has been performed.
 
 Release step (when authorized): bump version + CHANGELOG section on main,
 tag `vX.Y.Z` (Trusted Publishing), then bump `DATA_SEARCH_REF` in
@@ -55,7 +58,7 @@ pi-dotenv `setup_env.sh` to the release commit (drift check:
 
 ## Next actions (ranked)
 
-1. PDS09-D: sufficiency verdict from records/failures/omitted signals.
-2. q7: preserve conflicting counts (per-record count/fact extraction or count-preserving retention).
-3. macOS CI leg + one headless-parent run in a clean environment.
-4. Mutating install verification in an environment where the package manager allows it.
+1. APEL Discover live run (PDS-17 #38) once the parent pane is relaunched with bare `pi`: dispatch is the only blocked gate.
+2. In pi-dotenv, stop generating the project-local `research.ts` shim (it duplicates the installed package and aborts the second copy's load); keep `DATA_SEARCH_REF` as the pin record only.
+3. Post-release sync: `npm view pi-data-search@latest version gitHead` must equal `DATA_SEARCH_REF`; then re-verify a fresh session registers one research tool set.
+4. PDS-09 research quality (sufficiency semantics) and PDS-11 concurrency stay separate from release work.

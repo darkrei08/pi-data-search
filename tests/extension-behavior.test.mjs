@@ -5,6 +5,8 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "node:module";
 import path from "node:path";
+import os from "node:os";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 register(pathToFileURL(path.join(path.dirname(fileURLToPath(import.meta.url)), "extension-harness", "loader.mjs")).href);
@@ -22,6 +24,14 @@ async function isolateAgentDir() {
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
   process.env.PI_CODING_AGENT_DIR = mkdtempSync(join(tmpdir(), "pds-behavior-agentdir-"));
+}
+
+// A different install of the same package at another version: the evidence a
+// stale local copy produces, which must still yield to the installed package.
+function stalePackageRoot() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), "pds-stale-pkg-"));
+  writeFileSync(path.join(dir, "package.json"), JSON.stringify({ name: "pi-data-search", version: "0.0.0-stale" }));
+  return dir;
 }
 
 let cachedTools;
@@ -45,17 +55,22 @@ test("registers exactly the three native tools", async () => {
   assert.deepEqual([...tools.keys()].sort(), ["research_read", "research_search", "research_status"]);
 });
 
-test("duplicate load yields only with same-package same-version ownership evidence", async () => {
+test("duplicate load yields to the same package regardless of version", async () => {
   await loadTools();
   const mod = await import("../extensions/research.ts");
   const repoRoot = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
   const names = ["research_search", "research_read", "research_status"];
-  // Same package + version already registered: second copy registers nothing.
+  // Same package already registered (identical or stale version): second copy registers nothing.
   const sameCopy = {
     getAllTools: () => names.map((name) => ({ name, sourceInfo: { baseDir: repoRoot } })),
     registerTool: () => { throw new Error("must not be called"); },
   };
   assert.doesNotThrow(() => mod.default(sameCopy));
+  const staleCopy = {
+    getAllTools: () => names.map((name) => ({ name, sourceInfo: { baseDir: stalePackageRoot() } })),
+    registerTool: () => { throw new Error("must not be called"); },
+  };
+  assert.doesNotThrow(() => mod.default(staleCopy));
   // Different/unreadable owner: registration proceeds (Pi conflict diagnostic stands downstream).
   const registered = [];
   const otherCopy = {
