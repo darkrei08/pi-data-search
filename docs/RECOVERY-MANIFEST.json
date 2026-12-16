@@ -1,0 +1,118 @@
+{
+  "schema": "pi-data-search/recovery-manifest@1",
+  "generated_at": "2026-12-16T16:36:04+01:00",
+  "host_state_at_audit": {
+    "os": "Debian GNU/Linux 13 (trixie)",
+    "kernel": "Linux 7.0.14-30-pve x86_64",
+    "node": "v22.23.4",
+    "npm": "12.2.3",
+    "pi": "1.10.0"
+  },
+  "repository": {
+    "name": "pi-data-search",
+    "remote": "https://github.com/darkrei08/pi-data-search.git",
+    "default_branch": "main",
+    "integration_branch": "dev",
+    "npm_package": "pi-data-search",
+    "npm_published_version": "1.0.1",
+    "runtime_dependencies": 0,
+    "submodules": false,
+    "git_lfs": false
+  },
+  "refs": {
+    "dev": "6be433737f679e5a8da3a54901c8a46a06da9aec",
+    "main": "ab1052b66869d15f8ff5aafcce7807c79204be60",
+    "tags": {
+      "v1.0.0": "4d8c142d98b78f3684e85852c2c8d4a73fa56ade",
+      "v1.0.1": "ab1052b66869d15f8ff5aafcce7807c79204be60"
+    },
+    "evosearch": "44d6212f5b0c305ac4feb61c0d8b0f484de5ceaf"
+  },
+  "consolidation": {
+    "branch": "prestaged/dev-20261216-163604",
+    "base": "6be433737f679e5a8da3a54901c8a46a06da9aec",
+    "contents": ["docs/MIGRATION-HANDOFF.md", "docs/RECOVERY-MANIFEST.json"],
+    "code_changes": false
+  },
+  "recovery_branches": [
+    {
+      "branch": "prestaged/recovery/fast-anything-integration-20261216-163604",
+      "commit": "3edd3706a83a17a7dcd49bd4eb56c094f85430e9",
+      "workstream": "read-only fast-anything wrapper (script, tests, docs, task file)",
+      "integrated_in_dev": false,
+      "reason": "built on the pre-rename path skills/reusable-data-search/; needs path migration and review"
+    },
+    {
+      "branch": "prestaged/recovery/provider-routing-20261216-163604",
+      "commit": "d8d761e8fdf32bb089abd337aaa62175cc70a67c",
+      "workstream": "provider routing contract snapshot",
+      "integrated_in_dev": true,
+      "reason": "substance landed in dev as odd/tasks/provider-routing.md with updated paths; kept as original evidence"
+    },
+    {
+      "branch": "prestaged/recovery/standalone-docs-20261216-163604",
+      "commit": "dcef6e339c8abf74457b5cc1a97aa81510f9250c",
+      "workstream": "CONTRIBUTING.md and .gitattributes from the standalone lineage",
+      "integrated_in_dev": false,
+      "reason": "dev never received those two files; the rest of the lineage predates dev"
+    },
+    {
+      "branch": "prestaged/recovery/pi-data-search--20261216-154200",
+      "commit": "dcef6e339c8abf74457b5cc1a97aa81510f9250c",
+      "workstream": "duplicate safety copy created by the earlier 2026-12-16 pass",
+      "integrated_in_dev": false,
+      "reason": "duplicate of standalone-docs recovery branch"
+    }
+  ],
+  "local_only_branch_names": [
+    "silver-valley-71bf",
+    "worktree/brave-meadow-66e8",
+    "worktree/dev",
+    "worktree/emergency"
+  ],
+  "local_only_branch_note": "All four pointed at dcef6e339c8abf74457b5cc1a97aa81510f9250c, which is on origin/evosearch and on the recovery branches above. No unique commit is reachable only from them.",
+  "preservation_state": {
+    "unpushed_commits": 0,
+    "stashes": 0,
+    "dirty_worktrees": 0,
+    "worktrees_audited": 18,
+    "destructive_operations_used": false
+  },
+  "issues": [
+    { "number": 12, "state": "open", "kind": "wayfinder:map", "note": "map of the functional research engine" },
+    { "number": 26, "state": "open", "kind": "wayfinder:task", "note": "release readiness gate; main promotion stays a human gate" },
+    { "number": 38, "state": "open", "kind": "task", "note": "install/expose surface exists on dev; consumer-side APEL verification outstanding" },
+    { "number": 20, "state": "open", "kind": "wayfinder:research", "note": "benchmark research record; no migration blocker" },
+    { "number": 10, "state": "open", "kind": "wayfinder:task", "note": "parallel collect(); worker pool shipped in PR #41, wider gating on quota evidence" }
+  ],
+  "pull_requests": {
+    "open": [],
+    "last_merged": [48, 46, 45, 44, 43, 42, 41]
+  },
+  "verification": [
+    { "gate": "node --check helper bins", "result": "PASS" },
+    { "gate": "node --experimental-strip-types --check extensions/research.ts", "result": "PASS" },
+    { "gate": "npm test", "result": "PASS", "detail": "109 tests, 109 pass, 0 fail, 20.0s" },
+    { "gate": "npm pack --dry-run", "result": "PASS", "detail": "29 files, 175.9 kB" },
+    { "gate": "GitHub Actions CI on 6be4337", "result": "PASS", "detail": "ubuntu 22, ubuntu 24, windows 22, macos 22" },
+    { "gate": "secret scan of published recovery diffs", "result": "PASS", "detail": "no credentials in the three pushed recovery diffs" },
+    { "gate": "lockfile validation", "result": "NOT APPLICABLE", "detail": "no lockfile, no runtime dependencies" },
+    { "gate": "container matrix across Linux distributions", "result": "NOT RUN" },
+    { "gate": "npm publish / deploy", "result": "NOT RUN", "detail": "out of scope for this pass" }
+  ],
+  "environment_variables": [
+    "DATA_SEARCH_REF",
+    "PI_CODING_AGENT_DIR",
+    "PI_DATA_SEARCH_MIGRATE_PROJECTS",
+    "CRAWL4AI_API_TOKEN"
+  ],
+  "external_services": {
+    "required_for_build": [],
+    "optional_operator_configuration": ["Crawl4AI endpoint", "Firecrawl MCP", "BrowserOS (explicit human authorisation)"]
+  },
+  "not_preserved": [
+    "Windows execution beyond the GitHub Actions windows-latest leg",
+    "Container matrix across distribution families",
+    "Other repositories on the old host that carry their own unpushed work"
+  ]
+}
