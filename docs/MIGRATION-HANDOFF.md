@@ -24,13 +24,14 @@ session, or terminal history.
 
 | Ref | Commit | Notes |
 | --- | --- | --- |
-| `origin/dev` | `6be433737f679e5a8da3a54901c8a46a06da9aec` | Integration baseline; CI green for this exact SHA |
+| `origin/dev` | `f61fc52289fc21504977fb80a8cf6d90ff4e5e36` | Integration baseline at audit time: merge of PR #49 on top of `6be4337`. Run `git rev-parse origin/dev` for the head at read time. |
 | `origin/main` | `ab1052b66869d15f8ff5aafcce7807c79204be60` | Release `v1.0.1`; ancestor of `dev` (0 commits on main missing from dev) |
 | `v1.0.0` | `4d8c142d98b78f3684e85852c2c8d4a73fa56ade` | Released |
 | `v1.0.1` | `ab1052b66869d15f8ff5aafcce7807c79204be60` | Released, first trusted-publishing release |
 | `origin/evosearch` | `44d6212f5b0c305ac4feb61c0d8b0f484de5ceaf` | Historical lineage that contains the standalone bootstrap commits |
 
-`dev` is 10 commits ahead of `main` and 0 behind: everything released is inside `dev`.
+`dev` is 12 commits ahead of `main` and 0 behind: everything released is inside `dev`. The last two
+are the consolidation itself (`a3049f1` the handoff docs, `f61fc52` its merge commit).
 
 ## 3. Preservation inventory
 
@@ -85,12 +86,21 @@ No issue was closed: acceptance criteria for #26, #38, #20 and #10 are not met.
 | Test suite | `npm test` (`node --test --test-timeout=30000 "tests/*.test.mjs"`) | PASS — 109 tests, 109 pass, 0 fail, 20.0 s |
 | Package contents | `npm pack --dry-run` | PASS — 29 files, 175.9 kB |
 | CI on `dev` head `6be4337` | GitHub Actions `CI` | success — ubuntu 22, ubuntu 24, windows 22, macos 22 |
+| CI on the consolidation PR #49 (`a3049f1`) | GitHub Actions `CI` (pull_request event) | success — all four legs, macOS in 24 s |
+| CI on `dev` head `f61fc52` (push event) | GitHub Actions `CI` | BLOCKED — ubuntu 22, ubuntu 24, windows 22 pass; the macOS leg is cancelled by GitHub after 15 min with no failing step. The same commit's macOS leg passed under the pull_request event. Push-triggered macOS legs were cancelled the same way on the earlier `dev` push run. Infrastructure condition, not a code failure. |
 | Secret scan | pattern scan of the three published recovery diffs; tracked-file scan for `.env`/keys/`*.pem` | clean |
 | Lockfile | no lockfile in the repository; no runtime dependencies | NOT APPLICABLE |
 
 Not run on the old host: container matrix across Linux distributions, Windows path execution
 beyond the CI leg, and any publish to npm or deploy. Nothing was merged to `main`, tagged, or
 published during this pass.
+
+The Guardian Angel pre-commit gate is installed locally and requires `AGENTS.md` in the
+repository root, which this repository keeps untracked through `.git/info/exclude`. Its
+configured reviewer provider (`kilo:cliproxyapi/go/deepseek-v4-pro:high`) is over its monthly
+quota on the old host, so commits used the supported `GGA_PROVIDER` override with
+`kilo:cliproxyapi/deepseek/deepseek-v4.1-flash`; the review passed. A new host needs an
+operational reviewer provider before its hook can run.
 
 ## 7. New server requirements
 

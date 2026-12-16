@@ -20,7 +20,10 @@
     "git_lfs": false
   },
   "refs": {
-    "dev": "6be433737f679e5a8da3a54901c8a46a06da9aec",
+    "dev": "f61fc52289fc21504977fb80a8cf6d90ff4e5e36",
+    "dev_note": "merge commit of PR #49; run git rev-parse origin/dev for the head at read time",
+    "dev_ahead_of_main": 12,
+    "dev_behind_main": 0,
     "main": "ab1052b66869d15f8ff5aafcce7807c79204be60",
     "tags": {
       "v1.0.0": "4d8c142d98b78f3684e85852c2c8d4a73fa56ade",
@@ -31,6 +34,10 @@
   "consolidation": {
     "branch": "prestaged/dev-20261216-163604",
     "base": "6be433737f679e5a8da3a54901c8a46a06da9aec",
+    "commit": "a3049f1f965245e36f30a50ff45091caa99299c2",
+    "pull_request": 49,
+    "merge_commit": "f61fc52289fc21504977fb80a8cf6d90ff4e5e36",
+    "merged_into": "dev",
     "contents": ["docs/MIGRATION-HANDOFF.md", "docs/RECOVERY-MANIFEST.json"],
     "code_changes": false
   },
@@ -95,6 +102,9 @@
     { "gate": "npm test", "result": "PASS", "detail": "109 tests, 109 pass, 0 fail, 20.0s" },
     { "gate": "npm pack --dry-run", "result": "PASS", "detail": "29 files, 175.9 kB" },
     { "gate": "GitHub Actions CI on 6be4337", "result": "PASS", "detail": "ubuntu 22, ubuntu 24, windows 22, macos 22" },
+    { "gate": "GitHub Actions CI on PR #49 (a3049f1, pull_request event)", "result": "PASS", "detail": "all four legs; macOS 24s" },
+    { "gate": "GitHub Actions CI on dev f61fc52 (push event)", "result": "BLOCKED", "detail": "ubuntu 22/24 and windows 22 pass; macOS leg cancelled by GitHub after 15 min with no failing step. Same commit passed under pull_request. Infrastructure condition." },
+    { "gate": "Guardian Angel pre-commit review", "result": "PASS", "detail": "run with the supported GGA_PROVIDER override because the configured provider is over its monthly quota" },
     { "gate": "secret scan of published recovery diffs", "result": "PASS", "detail": "no credentials in the three pushed recovery diffs" },
     { "gate": "lockfile validation", "result": "NOT APPLICABLE", "detail": "no lockfile, no runtime dependencies" },
     { "gate": "container matrix across Linux distributions", "result": "NOT RUN" },
